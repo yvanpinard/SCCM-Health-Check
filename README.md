@@ -4,11 +4,9 @@
 ![Lecture seule](https://img.shields.io/badge/mode-lecture%20seule-2ea44f)
 ![Licence MIT](https://img.shields.io/badge/licence-MIT-blue)
 
-Bilan de santé **SCCM** en lecture seule : un script PowerShell qui interroge le site, la base SQL, WSUS, l'Active Directory et les GPO, puis produit un rapport HTML à onglets avec une liste de constats priorisés.
+Bilan de santé **SCCM** en lecture seule : un script PowerShell qui interroge le site, la base SQL, WSUS et l'Active Directory, puis produit un rapport HTML à onglets avec une liste de constats priorisés.
 
 > *English: read-only health check for Microsoft Configuration Manager (SCCM). It produces a tabbed HTML report. The report and the script comments are in French.*
-
-![Aperçu du rapport](docs/rapport.png)
 
 ## En bref
 
@@ -23,18 +21,17 @@ Bilan de santé **SCCM** en lecture seule : un script PowerShell qui interroge l
 | Onglet | Contenu |
 |---|---|
 | Constats | Synthèse de tous les points relevés, du plus grave au moins grave |
-| Infra | Schéma de l'infrastructure généré automatiquement (rôles, SQL, SUP, DP, AD, consoles, clients), OS, mise à jour cumulative, disques et dernier démarrage de chaque serveur |
-| Site | Composants et rôles en alerte avec leurs messages, backlog des inbox, charge du serveur de site et du serveur SQL, prérequis d'exécution du script |
-| Distribution | Points de distribution, groupes de DP, groupes de limites, état de distribution des contenus |
-| Sources | Répertoires des partages de sources qui ne sont plus utilisés par aucun objet SCCM |
+| Infra | Schéma de l'infrastructure généré automatiquement (rôles, SQL, SUP, DP, AD, consoles, clients), OS, mise à jour cumulative, disques et dernier démarrage de chaque serveur, consoles installées (alerte au-delà de 5 postes de travail) |
+| Site | Composants et rôles en alerte avec leurs messages, backlog des inbox, charge du serveur de site et du serveur SQL, prérequis pour la génération du rapport |
+| Distribution | Points de distribution, groupes de DP, groupes de limites, état de distribution des contenus, nombre de clients par groupe de limites et clients hors de tout groupe (par réseau) |
+| Sources | Répertoires des partages de sources qui ne sont plus utilisés par aucun objet SCCM, avec un rappel de prudence avant toute suppression |
 | Mises à jour | WSUS / SUP (synchronisation, SUSDB, WsusPool), synthèse par produit en postes (Windows, Office, Edge, Defender...), détail par mise à jour, versions réellement installées |
 | Déploiements | Nombre par type, déploiements récents, top des taux d'erreur, séquences de tâches obligatoires, ciblage All Systems |
 | Regroupements | Évaluation des regroupements (durées, erreurs) |
-| Clients | Santé, inactivité, version du client, OS et fin de support, BitLocker (inventaire), espace disque, PC présents dans l'AD mais absents de SCCM |
-| Matériel | Modèles de postes, Secure Boot, compatibilité Windows 11 (exigences Microsoft) |
+| Clients | Santé, inactivité, version du client, OS et fin de support, BitLocker (inventaire), espace disque, PC présents dans l'AD mais absents de SCCM, paramètres client personnalisés et par défaut, avec pour chaque composant le nombre de postes où un paramètre plus prioritaire le remplace |
+| Matériel | Modèles de postes (variantes d'un même modèle regroupées), Secure Boot, compatibilité Windows 11 (exigences Microsoft) |
 | Messages d'état | Erreurs et avertissements les plus fréquents, avec le texte complet du dernier message et la signification des codes d'erreur |
-| Masterisation | Séquences de tâches réussies et en échec, étapes en erreur, niveau de mise à jour des images OS |
-| GPO | Liaisons, GPO vides, versions AD / SYSVOL, droits de lecture, paramètres Windows Update en conflit avec le SUP, scripts VBScript |
+| Masterisation | Séquences de tâches réussies et en échec, étapes en erreur, niveau de mise à jour des images OS, images de démarrage comparées à l'ADK du serveur de site |
 | SQL | Version, mémoire, tailles, journaux, sauvegardes, plus grosses tables, fragmentation des index (option) |
 | Tâches planifiées | Tâches créées par un compte de domaine sur les serveurs SCCM et leur dernier résultat |
 | RBAC | Utilisateurs administratifs, état des comptes dans l'AD, dernière ouverture de la console |
@@ -45,8 +42,8 @@ Chaque onglet se termine par la liste des journaux à consulter pour creuser une
 
 **Il lit :**
 - la base SQL du site, `msdb` et des vues système SQL (requêtes `SELECT` et `DBCC SQLPERF(LOGSPACE)`) ;
-- le fournisseur SMS et les serveurs du site par WMI / CIM, le registre en lecture seule (`StdRegProv`, méthode `GetDWORDValue`) ;
-- l'Active Directory (LDAP), les GPO et SYSVOL ;
+- le fournisseur SMS et les serveurs du site par WMI / CIM, le registre en lecture seule (`StdRegProv` : `GetDWORDValue`, `GetStringValue`, `EnumKey`), les correctifs installés (`Win32_QuickFixEngineering`) ;
+- l'Active Directory (LDAP) ;
 - sur les SUP, par WinRM : configuration WSUS, IIS et emplacement de la SUSDB ;
 - les tâches planifiées des serveurs SCCM (`Get-ScheduledTask`).
 
@@ -93,7 +90,6 @@ Unblock-File -Path C:\Scripts\SCCMHealth\Get-SCCMHealth.ps1
 | SCCM | Rôle *Read-only Analyst* au minimum |
 | SQL | Lecture sur la base du site (`CM_xxx`) et `msdb`, permission `VIEW SERVER STATE` |
 | Serveurs du site | Administrateur local (WMI, partages `C$` et `SMS_<site>`) |
-| GPO | Lecture des GPO et de SYSVOL, module RSAT `GroupPolicy` (sinon `-SkipGPO`) |
 | Réseau | SQL, WinRM (5985) ou WMI/DCOM (135 et ports RPC dynamiques), SMB (445), LDAP (389). WinRM vers les SUP pour le détail WSUS |
 | Inventaire matériel | Pour une compatibilité Windows 11 complète : classes TPM (`Win32_Tpm`), Firmware (`SMS_Firmware`) et Boîtier système (`Win32_SystemEnclosure`). Pour BitLocker : `Win32_EncryptableVolume` |
 
@@ -101,7 +97,7 @@ Le poste d'exécution idéal est le serveur de site ou un serveur d'administrati
 
 ### Modèle de tiering (Tier 0 / 1 / 2)
 
-Le script **ne gère pas le cloisonnement en tiers**. Il s'exécute avec un seul compte et se connecte (WMI, SMB, WinRM) à tous les serveurs du site, points de distribution compris, ainsi qu'aux serveurs qui hébergent les partages de sources. Il ne se connecte à aucun poste de travail : les informations sur les clients viennent de la base SQL. La lecture de l'AD, des GPO et de SYSVOL ne demande aucun droit d'administration.
+Le script **ne gère pas le cloisonnement en tiers**. Il s'exécute avec un seul compte et se connecte (WMI, SMB, WinRM) à tous les serveurs du site, points de distribution compris, ainsi qu'aux serveurs qui hébergent les partages de sources. Il ne se connecte à aucun poste de travail : les informations sur les clients viennent de la base SQL. La lecture de l'AD ne demande aucun droit d'administration.
 
 Si votre environnement applique le tiering :
 - exécutez le rapport avec un compte dédié du tier qui administre SCCM (en général le Tier 1, ou le Tier 0 si SCCM gère les contrôleurs de domaine), depuis un serveur de ce même tier ;
@@ -148,7 +144,6 @@ Le rapport est créé dans `C:\Temp\SCCMHealth\Rapports` et s'ouvre dans n'impor
 | `-SourceExclude` | aucun | Chemins ignorés par la détection automatique des partages de sources |
 | `-SusdbPath` | détection auto | Emplacement de `SUSDB.mdf` (WID) si la détection échoue |
 | `-SkipDPCheck` | | Pas de test individuel des points de distribution |
-| `-SkipGPO` | | Pas de contrôle des GPO |
 | `-SkipSources` | | Pas de recherche des répertoires de sources inutilisés |
 | `-SkipScheduledTasks` | | Pas d'inventaire des tâches planifiées |
 | `-IndexFrag` | | Calcule la fragmentation des index de la base CM (plus long) |
@@ -157,6 +152,7 @@ Le rapport est créé dans `C:\Temp\SCCMHealth\Rapports` et s'ouvre dans n'impor
 
 Dans le **Planificateur de tâches**, créez une tâche avec les réglages suivants :
 
+![Tâche planifiée](docs/planificateur.png)
 
 | Onglet | Réglage |
 |---|---|
@@ -197,6 +193,6 @@ Le script est pensé pour fonctionner dans la durée sans mise à jour réguliè
 
 Les issues et pull requests sont bienvenues. Avant de partager une capture ou un extrait de rapport, **masquez les noms de serveurs, de domaine et de site** : le rapport contient des informations sur votre infrastructure.
 
-## Licence
+## Auteur et licence
 
-Distribué sous licence [MIT](LICENSE). Le script est fourni tel quel, sans garantie : lisez-le et testez-le avant tout usage en production.
+Développé par Yvan Pinard ([winappack.fr](https://winappack.fr)), coécrit avec [Claude Code](https://claude.com/claude-code) (Anthropic). Distribué sous licence [MIT](LICENSE). Le script est fourni tel quel, sans garantie : lisez-le et testez-le avant tout usage en production.

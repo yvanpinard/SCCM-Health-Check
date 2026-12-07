@@ -1,4 +1,4 @@
-# Get-SCCMHealth.ps1 | version 1.0 du 02/12/2026
+# Get-SCCMHealth.ps1 | version 2.0 du 06/12/2026 | Yvan Pinard (https://winappack.fr) | licence MIT
 #requires -Version 5.1
 <#
 .SYNOPSIS
@@ -6,9 +6,10 @@
 
 .DESCRIPTION
     Contrôles réalisés :
-      0. Prérequis : compte, élévation, module GroupPolicy, accès administrateur (WMI, partage C$) aux serveurs SCCM
+      0. Prérequis : compte, élévation, accès administrateur (WMI, partage C$) aux serveurs SCCM
       1. Site, rôles et composants en alerte avec le détail de leurs messages, backlog et fichiers anciens des inbox
-      2. Points de distribution (joignabilité, groupes de distribution, groupes de limites et limites) et état de distribution des contenus
+      2. Points de distribution (joignabilité, groupes de distribution, groupes de limites et limites) et état de distribution des contenus,
+         clients rattachés à chaque groupe de limites et clients hors de tout groupe
       3. Points de gestion (mplist, compression xpress orpheline dans IIS)
          Sources : répertoires (niveau 1, et niveau 2 des répertoires partiellement utilisés) des partages de sources
          qui ne sont plus utilisés par aucun objet SCCM (applications lues par le fournisseur SMS) ; partages déduits des sources
@@ -18,21 +19,21 @@
       5. Déploiements (nombre par type et déploiements créés ces 30 derniers jours, hors mises à jour SUP ; top en % d'erreur, TS obligatoires, ciblage All Systems)
       6. Évaluation des regroupements
       7. État des clients (synthèse, seuils d'inactivité et de nettoyage, santé, version du client attendue,
-         OS et fin de support, BitLocker d'après l'inventaire, espace libre sur C:, PC de l'AD absents de SCCM)
+         OS et fin de support, BitLocker d'après l'inventaire, espace libre sur C:, PC de l'AD absents de SCCM),
+         paramètres client réellement appliqués par composant (priorités et masquages)
          Parc matériel : modèles de postes (une ligne par RAM, Secure Boot détaillé par état), compatibilité Windows 11
          (exigences Microsoft), postes à vérifier
       8. Messages d'état les plus récurrents (erreurs et avertissements), alerte si une erreur touche plus de 5 % du parc
          ou un avertissement plus de 10 %
       9. Masterisation : séquences de tâches réussies / en échec, étapes en erreur, niveau de mise à jour des images OS
-         utilisées par les séquences (KB cumulatives manquantes, maintenance planifiée)
+         utilisées par les séquences (KB cumulatives manquantes, maintenance planifiée), images de démarrage comparées à l'ADK du serveur de site
      10. Mises à jour SCCM (Mises à jour et maintenance, avec date de publication)
-     11. GPO (liaisons, vides, versions AD/SYSVOL, droits de lecture, paramètres Windows Update, scripts VBScript)
-     12. SQL (version, mémoire, tailles, ratio par poste, journaux, sauvegardes, tables, fragmentation en option)
-     13. Charge du serveur de site (et du serveur SQL s'il est distinct) : CPU, RAM, services (onglet Site)
-     14. Tâches planifiées créées par un compte de domaine (hors comptes ordinateur) sur les serveurs SCCM, avec leur dernier résultat
-     15. RBAC : utilisateurs administratifs, membres des groupes, état AD, dernière connexion AD et dernière ouverture de la console
-     16. Infra : schéma de l'infrastructure SCCM complété automatiquement (serveurs par rôle, SQL, SUP, AD, consoles, clients, DP),
-         rôles et système de chaque serveur (OS, mise à jour cumulative, disques, dernier démarrage)
+     11. SQL (version, mémoire, tailles, ratio par poste, journaux, sauvegardes, tables, fragmentation en option)
+     12. Charge du serveur de site (et du serveur SQL s'il est distinct) : CPU, RAM, services (onglet Site)
+     13. Tâches planifiées créées par un compte de domaine (hors comptes ordinateur) sur les serveurs SCCM, avec leur dernier résultat
+     14. RBAC : utilisateurs administratifs, membres des groupes, état AD, dernière connexion AD et dernière ouverture de la console
+     15. Infra : schéma de l'infrastructure SCCM complété automatiquement (serveurs par rôle, SQL, SUP, AD, consoles, clients, DP),
+         rôles et système de chaque serveur (OS, mise à jour cumulative, disques, dernier démarrage), consoles installées (alerte au-delà de 5 postes)
 
     Rapport HTML : une cellule rouge signale une valeur hors norme. Les heures sont affichées en heure locale.
     Chaque onglet se termine par la liste des journaux à consulter pour analyser les erreurs.
@@ -42,11 +43,10 @@
     Aucune modification n'est effectuée.
 
 .NOTES
-    Version 1.0 du 02/12/2026.
+    Version 2.0 du 06/12/2026. Auteur : Yvan Pinard (https://winappack.fr). Licence MIT.
     PowerShell 5.1, à lancer en administrateur.
     Droits : lecture SCCM (Read-only Analyst minimum), lecture sur la base CM et msdb + VIEW SERVER STATE,
-             admin local des serveurs de site (C$, SMS_<site>, WMI), lecture GPO / SYSVOL.
-    Module GroupPolicy (RSAT) requis pour la partie GPO.
+             admin local des serveurs de site (C$, SMS_<site>, WMI).
     Les seuils d'alerte sont indicatifs, à ajuster au contexte.
     Niveau de mise à jour cumulative : déduit du catalogue des mises à jour synchronisé par SCCM (titres des mises à jour
     cumulatives, à défaut scan des postes), sans référentiel mensuel à maintenir.
@@ -54,6 +54,9 @@
     Source : https://learn.microsoft.com/windows/release-health/
     Parc matériel : activer dans les paramètres client les classes d'inventaire TPM (Win32_Tpm), Firmware (SMS_Firmware)
     et Boîtier système (Win32_SystemEnclosure) pour une compatibilité Windows 11 complète.
+
+.LINK
+    https://github.com/yvanpinard/SCCM-Health-Check
 
 .EXAMPLE
     .\Get-SCCMHealth.ps1
@@ -79,7 +82,6 @@ param(
     [string]$OutDir = 'C:\Temp\SCCMHealth',           # dossiers Logs (journaux) et Rapports (HTML)
     [int]$RetentionDays = 90,                         # conservation des rapports et journaux du script
     [switch]$SkipDPCheck,                             # pas de test individuel des DP (ping, ports, disques)
-    [switch]$SkipGPO,                                 # pas de contrôle des GPO
     [string[]]$SourceRoots = @(),                     # partages de sources à contrôler ; vide = déduits des sources (applications, packages, pilotes)
     [string[]]$SourceExclude = @(),                   # chemins ignorés par la détection automatique des partages de sources (SMS_<site> déjà exclu)
     [switch]$SkipSources,                             # pas de recherche des répertoires de sources inutilisés
@@ -89,11 +91,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0'
+$ScriptVersion = '2.0'
 
 # Onglets : -Onglets vide = tous. Comparaison sans accents, espaces, apostrophes ni casse (« MisesAJour » = « Mises à jour »)
 $TabNames = @('Infra', 'Site', 'Distribution', 'Sources', 'Mises à jour', 'Déploiements', 'Regroupements', 'Clients', 'Matériel',
-              "Messages d'état", 'Masterisation', 'GPO', 'SQL', 'Tâches planifiées', 'RBAC')
+              "Messages d'état", 'Masterisation', 'SQL', 'Tâches planifiées', 'RBAC')
 function ConvertTo-TabKey([string]$Text) { ($Text.Normalize([Text.NormalizationForm]::FormD) -replace '\p{Mn}', '' -replace "[\s'’_\-]", '').ToLower() }
 $TabSel = $null
 if ($Onglets) {
@@ -122,9 +124,52 @@ Write-Host "Rétention $RetentionDays j : $($old.Count) ancien(s) fichier(s) sup
 trap { Write-Host "ERREUR BLOQUANTE : $_" -ForegroundColor Red; Stop-Transcript | Out-Null; break }
 
 $Sections = New-Object System.Collections.Generic.List[object]
+$TabNotice = @{}   # avertissement affiché en tête d'un onglet (titre, texte)
 $Findings = New-Object System.Collections.Generic.List[object]
 
 #region Référentiels
+# Crédit affiché en haut à droite du rapport. $LogoSvg : logo WinAppack (SVG intégré au rapport ; vide : nom seul)
+$AuthorName = 'Yvan Pinard'
+$AuthorUrl  = 'https://winappack.fr'
+$RepoUrl    = 'https://github.com/yvanpinard/SCCM-Health-Check'
+$License    = 'Licence MIT'
+$LogoSvg    = @'
+<svg width="200" height="173" version="1.1" viewBox="0 0 200 173" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<linearGradient id="b" x2="1" gradientTransform="matrix(167 0 0 167 623 75)" gradientUnits="userSpaceOnUse">
+<stop stop-color="#272f69" offset="0"/>
+<stop stop-color="#272f69" offset=".12"/>
+<stop stop-color="#263c90" offset=".28"/>
+<stop stop-color="#384b9b" offset=".51"/>
+<stop stop-color="#263c90" offset=".74"/>
+<stop stop-color="#272f69" offset=".89"/>
+<stop stop-color="#272f69" offset="1"/>
+</linearGradient>
+<linearGradient id="a" x2="1" gradientTransform="matrix(61 0 0 61 719 69)" gradientUnits="userSpaceOnUse">
+<stop stop-color="#272f69" offset="0"/>
+<stop stop-color="#272f69" offset=".12"/>
+<stop stop-color="#263c90" offset=".28"/>
+<stop stop-color="#384b9b" offset=".51"/>
+<stop stop-color="#263c90" offset=".74"/>
+<stop stop-color="#272f69" offset=".89"/>
+<stop stop-color="#272f69" offset="1"/>
+</linearGradient>
+</defs>
+<g id="c" transform="translate(-623 14)" stroke-width="1.9">
+<g fill="#66b32e">
+<path d="m749 9.3-7.3 3.1-8.7-20 7.3-3.1z"/>
+<path d="m769 8.6-7.9-0.5 1.4-22 7.9 0.5z"/>
+<path d="m787 17-6.3-4.7 13-18 6.3 4.7z"/>
+<path d="m799 33-3.1-7.3 20-8.7 3.1 7.3z"/>
+<path d="m800 51 0.93-7.8 22 2.6-0.93 7.8z"/>
+</g>
+<path d="m715-8.3 21 21h-92v127h146v19h-167v-167z" fill="url(#b)"/>
+<path d="m719 94-6.9 19c-0.43 1.2-1.3 1.8-2.6 1.8h-15c-1.3 0-2.2-0.61-2.6-1.8l-27-72c-0.36-1.1-0.27-2.6 1.8-2.6h19c1.3 0 2.1 0.61 2.5 1.8l14 43 12-43c0.41-1.2 1.2-1.9 2.5-1.9h19c1.7 0 2.3 1.1 1.8 2.6l-7.6 24" fill="#272f69"/>
+<path d="m780 22c-42 60-53 68-50 43l-11 29 6.6 19c0.29 0.84 1.1 1.4 2 1.4h16c0.86 0 1.6-0.53 1.9-1.3" fill="url(#a)"/>
+</g>
+</svg>
+'@
+
 # Codes d'erreur fréquents. Les autres sont traduits par SrsResources.dll si la console SCCM est installée sur ce poste.
 $ErrText = @{
     '0x80004005' = 'E_FAIL : erreur non spécifiée'
@@ -231,6 +276,7 @@ Messages d'état|statesys.log|{SITE}|Traitement des messages d'état envoyés pa
 Messages d'état|Console SCCM|Surveillance > État du système > État des composants|Clic droit sur un composant > Afficher les messages
 Masterisation|smsts.log|WinPE : X:\Windows\Temp\SMSTSLog puis X:\SMSTSLog ; avant le client : C:\_SMSTaskSequence\Logs\Smstslog ; ensuite : C:\Windows\CCM\Logs\SMSTSLog puis C:\Windows\CCM\Logs|Déroulement de la séquence de tâches, étape en échec et code retour
 Masterisation|SMSPXE.log|DP PXE|Démarrage PXE et images de démarrage proposées
+Masterisation|SMSProv.log|{SITE}|Rechargement et mise à jour des images de démarrage (version de l'ADK utilisée)
 Masterisation|TSAgent.log|{POSTE}|Vérification des dépendances avant le lancement de la séquence
 Masterisation|setupact.log|Poste : C:\Windows\Panther (installation) ou C:\$WINDOWS.~BT\Sources\Panther (mise à niveau)|Erreurs d'installation de Windows
 Masterisation|AppEnforce.log|{POSTE}|Applications installées pendant la séquence
@@ -239,10 +285,6 @@ Sources|distmgr.log|{SITE}|Lecture des sources lors de la mise à jour des conte
 Matériel|InventoryAgent.log|{POSTE}|Collecte de l'inventaire matériel sur le poste
 Matériel|dataldr.log|{SITE}|Chargement des inventaires matériels en base
 Matériel|Paramètres client|Console : Administration > Paramètres client > Inventaire matériel|Classes collectées (TPM, Firmware, Boîtier système, Disque...)
-GPO|GroupPolicy / Operational|Poste : Observateur d'événements > Microsoft > Windows > GroupPolicy|Application des GPO et erreurs de traitement
-GPO|gpresult /h rapport.html|Poste (invite de commandes en administrateur)|GPO réellement appliquées ou filtrées
-GPO|WUAHandler.log|{POSTE}|Conflit entre une GPO Windows Update et le SUP (0x87D00692)
-GPO|DFS Replication|Contrôleurs de domaine : Observateur d'événements|Réplication SYSVOL (versions AD et SYSVOL différentes)
 SQL|smsdbmon.log|{SITE}|Déclencheurs et notifications de la base
 SQL|smsbkup.log|{SITE}|Tâche de maintenance Backup Site Server
 SQL|ERRORLOG|Instance SQL : dossier MSSQL\Log (ou SSMS > Gestion > Journaux SQL Server)|Erreurs SQL, échecs de connexion, manque d'espace
@@ -279,7 +321,7 @@ function Add-Finding {
 # -Red : @{ Colonne = { condition sur $_ } } ; les cellules concernées passent en rouge dans le rapport HTML
 # -Bold : { condition sur $_ } ; les lignes concernées passent en gras (ligne de total)
 function Add-Section {
-    param([string]$Title, $Data, [hashtable]$Red = @{}, [string]$Note, [scriptblock]$Bold)
+    param([string]$Title, $Data, [hashtable]$Red = @{}, [string]$Note, [scriptblock]$Bold, [string[]]$Merge = @(), [string[]]$MergeKey = @(), [string]$Before)
     $rows  = @($Data | Where-Object { $_ })
     $marks = foreach ($r in $rows) {
         $ko = @{}
@@ -287,9 +329,13 @@ function Add-Section {
         if ($Bold) { try { if ($r | ForEach-Object $Bold) { $ko['__total'] = $true } } catch { } }
         $ko
     }
-    $Sections.Add([pscustomobject]@{ Tab = $script:CurrentTab; Title = $Title; Data = $rows; Marks = @($marks); Note = $Note })
+    $sec = [pscustomobject]@{ Tab = $script:CurrentTab; Title = $Title; Data = $rows; Marks = @($marks); Note = $Note; Merge = $Merge; MergeKey = $MergeKey }
+    # -Before : placée juste avant la première section de l'onglet dont le titre commence par ce texte (sinon à la fin)
+    $pos = -1
+    if ($Before) { for ($i = 0; $i -lt $Sections.Count; $i++) { if ($Sections[$i].Tab -eq $script:CurrentTab -and $Sections[$i].Title -like "$Before*") { $pos = $i; break } } }
+    if ($pos -ge 0) { $Sections.Insert($pos, $sec) } else { $Sections.Add($sec) }
     Write-Host "`n--- $Title ---" -ForegroundColor Cyan
-    if ($rows.Count) { $rows | Select-Object * -ExcludeProperty _* | Format-Table -AutoSize | Out-String -Width 300 | Write-Host }
+    if ($rows.Count) { ($rows | Select-Object * -ExcludeProperty _* | Format-Table -AutoSize | Out-String -Width 300) -replace '\*\*', '' | Write-Host }
     else { Write-Host '  (aucune donnée)' }
     if ($Note) { Write-Host "  $Note" -ForegroundColor DarkGray }
 }
@@ -557,6 +603,26 @@ function ConvertFrom-QfeDate($Value) {
         if ([datetime]::TryParseExact($t, $f, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$d)) { return $d }
     }
     $null
+}
+
+# ADK et module WinPE installés sur un serveur : programmes installés lus dans le registre par WMI (StdRegProv, lecture seule)
+# Résultat : nom affiché > version (ex. « Windows Assessment and Deployment Kit » > 10.1.26100.9457)
+function Get-AdkInfo([string]$Computer) {
+    $res = @{}
+    $s = New-RemoteSession $Computer
+    try {
+        $reg = { param([string]$Method, [hashtable]$Arg) Invoke-CimMethod -CimSession $s -Namespace root\cimv2 -ClassName StdRegProv -MethodName $Method -Arguments $Arg }
+        foreach ($root in 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall') {
+            $keys = @((& $reg EnumKey @{ hDefKey = [uint32]2147483650; sSubKeyName = $root }).sNames)
+            foreach ($k in ($keys | Where-Object { $_ })) {
+                $dn = (& $reg GetStringValue @{ hDefKey = [uint32]2147483650; sSubKeyName = "$root\$k"; sValueName = 'DisplayName' }).sValue
+                if ($dn -like 'Windows Assessment and Deployment Kit*') {
+                    $res[[string]$dn] = [string](& $reg GetStringValue @{ hDefKey = [uint32]2147483650; sSubKeyName = "$root\$k"; sValueName = 'DisplayVersion' }).sValue
+                }
+            }
+        }
+    } finally { Remove-CimSession $s }
+    $res
 }
 
 # Disques, OS, révision du build (UBR), dernier démarrage et dernier correctif installé d'un serveur, par WMI (lecture seule)
@@ -1041,31 +1107,62 @@ function Format-Cell($Value) {
     if ($null -eq $Value) { return '' }
     if ($Value -is [datetime]) { if ($Value.TimeOfDay.Ticks -eq 0) { return $Value.ToString('dd/MM/yyyy') } else { return $Value.ToString('dd/MM/yyyy') + '&#160;' + $Value.ToString('HH:mm') } }
     if ($Value -is [bool]) { if ($Value) { return 'Oui' } else { return 'Non' } }
-    [System.Net.WebUtility]::HtmlEncode([string]$Value) -replace "`r?`n", '<br>'
+    # **texte** : affiché en gras
+    [System.Net.WebUtility]::HtmlEncode([string]$Value) -replace "`r?`n", '<br>' -replace '\*\*(.+?)\*\*', '<b>$1</b>'
 }
 
 # Colonnes affichées sans retour à la ligne (chemins)
 $NoWrapCols = @('FichierSUSDB')
 
 # Propriétés commençant par « _ » : non affichées ; _Tip_<Colonne> : infobulle de la cellule <Colonne> (survol de la souris)
-function ConvertTo-HtmlTable($Rows, $Marks) {
+# $Merge : colonnes dont les cellules sont fusionnées sur des lignes consécutives d'un même groupe ; groupe défini par $MergeKey
+# (toutes les colonnes de $Merge par défaut). Une cellule ne fusionne que si sa valeur est aussi identique dans le groupe.
+function ConvertTo-HtmlTable($Rows, $Marks, [string[]]$Merge = @(), [string[]]$MergeKey = @()) {
     $cols = @($Rows[0].PSObject.Properties | ForEach-Object { $_.Name } | Where-Object { -not $_.StartsWith('_') })
+    $Merge = @($Merge | Where-Object { $_ -in $cols })
+    if (-not $MergeKey) { $MergeKey = $Merge }
+    $spans = @{}; $grp = @{}
+    $runs = { param([string[]]$kc)
+        $i = 0
+        while ($i -lt $Rows.Count) {
+            $key = ($kc | ForEach-Object { [string]$Rows[$i].$_ }) -join "`t"
+            $j = $i + 1
+            while ($j -lt $Rows.Count -and (($kc | ForEach-Object { [string]$Rows[$j].$_ }) -join "`t") -eq $key) { $j++ }
+            ,@($i, $j)
+            $i = $j
+        } }
+    if ($Merge) {
+        foreach ($r in @(& $runs $MergeKey)) { if ($r[0] -gt 0) { $grp[$r[0]] = $true } }
+        foreach ($c in $Merge) {
+            foreach ($r in @(& $runs (@($MergeKey) + $c | Select-Object -Unique))) {
+                $spans["$c|$($r[0])"] = $r[1] - $r[0]
+                for ($k = $r[0] + 1; $k -lt $r[1]; $k++) { $spans["$c|$k"] = 0 }
+            }
+        }
+    }
     $sb   = New-Object System.Text.StringBuilder
     [void]$sb.Append('<table><tr>')
     # En-têtes : coupure possible entre les mots collés (DerniereSynchroOK) et après « _ » si le tableau est trop large
-    foreach ($c in $cols) { [void]$sb.Append('<th>' + ((Format-Cell $c) -creplace '(?<=\p{Ll})(?=\p{Lu})', '<wbr>' -replace '_', '_<wbr>') + '</th>') }
+    foreach ($c in $cols) { [void]$sb.Append('<th>' + ((Format-Cell $c) -creplace '(?<=\p{Ll})(?=\p{Lu}[\p{L}\d]{3})', '<wbr>' -replace '_', '_<wbr>') + '</th>') }
     [void]$sb.Append('</tr>')
     for ($i = 0; $i -lt $Rows.Count; $i++) {
-        [void]$sb.Append($(if ($Marks[$i] -and $Marks[$i]['__total']) { '<tr class="total">' } else { '<tr>' }))
+        $trc = @($(if ($Marks[$i] -and $Marks[$i]['__total']) { 'total' }), $(if ($grp[$i]) { 'grp' })) | Where-Object { $_ }
+        [void]$sb.Append($(if ($trc) { '<tr class="' + ($trc -join ' ') + '">' } else { '<tr>' }))
         foreach ($c in $cols) {
-            $cl  = @($(if ($Marks[$i] -and $Marks[$i][$c]) { 'ko' }), $(if ($c -in $NoWrapCols) { 'nw' })) | Where-Object { $_ }
+            $rs = ''
+            if ($spans.ContainsKey("$c|$i")) {
+                $n = $spans["$c|$i"]
+                if ($n -eq 0) { continue }
+                if ($n -gt 1) { $rs = " rowspan=`"$n`"" }
+            }
+            $cl  = @($(if ($Marks[$i] -and $Marks[$i][$c]) { 'ko' }), $(if ($c -in $NoWrapCols) { 'nw' }), $(if ($rs) { 'fus' })) | Where-Object { $_ }
             $cls = if ($cl) { ' class="' + ($cl -join ' ') + '"' } else { '' }
             $v   = $Rows[$i].$c
             # Colonnes de pourcentage (nom contenant Pct ou Taux) : valeur suivie de « % »
             $txt = if ($c -match 'Pct|Taux' -and $null -ne $v -and $v -isnot [string] -and $v -isnot [bool]) { '{0:0.#} %' -f [double]$v } else { Format-Cell $v }
             $tp  = $Rows[$i].PSObject.Properties["_Tip_$c"]
             $tip = if ($tp -and $tp.Value) { ' data-tip="' + [System.Net.WebUtility]::HtmlEncode([string]$tp.Value) + '"' } else { '' }
-            [void]$sb.Append("<td$cls$tip>" + $txt + '</td>')
+            [void]$sb.Append("<td$rs$cls$tip>" + $txt + '</td>')
         }
         [void]$sb.Append('</tr>')
     }
@@ -1080,6 +1177,9 @@ function New-HtmlReport([string]$Title, [string]$Meta) {
 body{margin:0;background:var(--fond);color:var(--texte);font:13px/1.45 "Segoe UI",Arial,sans-serif}
 header{position:sticky;top:0;z-index:10;background:#fff;border-bottom:1px solid var(--bord);padding:16px 28px 0;box-shadow:0 1px 3px rgba(16,24,40,.06)}
 h1{margin:0;font-size:20px;font-weight:600;color:var(--bleu)}
+.top{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap}
+.credit{display:flex;align-items:center;gap:10px;font-size:12px;color:var(--gris);text-align:right;line-height:1.5}
+.credit img{height:30px;width:auto;display:block}.credit a{color:var(--bleu);text-decoration:none}.credit a:hover{text-decoration:underline}.credit b{font-weight:600}
 .meta{margin:3px 0 12px;color:var(--gris);font-size:12px}
 .tabs{display:flex;flex-wrap:wrap;gap:2px}
 .tab{border:0;border-bottom:3px solid transparent;background:none;padding:8px 14px;font:inherit;color:var(--gris);cursor:pointer;border-radius:4px 4px 0 0}
@@ -1101,8 +1201,10 @@ td[data-tip]{cursor:help;text-decoration:underline dotted #98a2b3;text-underline
 #tip{position:fixed;z-index:50;display:none;max-width:520px;padding:8px 10px;border-radius:6px;background:#1d2939;color:#fff;font-size:12px;line-height:1.45;
      white-space:pre-wrap;box-shadow:0 4px 14px rgba(16,24,40,.25);pointer-events:none}
 tr:hover td{background:#f9fafb}
+tr.grp td{border-top:2px solid #d0d5dd}td.fus{background:#fff;vertical-align:middle;font-weight:600}tr:hover td.fus{background:#fff}
 td.ko,tr:hover td.ko{background:var(--rouge-fond);color:var(--rouge);font-weight:600}
 .note{margin:10px 0 0;color:var(--gris);font-size:12px;max-width:1400px}
+.avert{background:var(--orange-fond);border-color:#f7c99a}.avert h2{color:var(--orange)}.avert p{margin:0;max-width:1400px}
 .vide{margin:0;color:#98a2b3;font-style:italic}
 .kpis{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:16px}
 .kpi{background:#fff;border:1px solid var(--bord);border-left:4px solid var(--info);border-radius:6px;padding:10px 18px;min-width:140px;color:var(--gris);font-size:12px}
@@ -1183,6 +1285,9 @@ a{color:var(--bleu);text-decoration:none}a:hover{text-decoration:underline}
             '<div class="card"><h2>Constats</h2><div class="scroll"><table><tr><th>Niveau</th><th>Onglet</th><th>Domaine</th><th>Constat</th></tr>' + ($rows -join '') + '</table></div></div>'
         }
         else {
+            if ($TabNotice.ContainsKey($tb)) {
+                '<div class="card avert"><h2>' + (Format-Cell $TabNotice[$tb][0]) + '</h2><p>' + (Format-Cell $TabNotice[$tb][1]) + '</p></div>'
+            }
             $alerts = @($Findings | Where-Object { $_.Onglet -eq $tb -and $_.Niveau -in 'CRITIQUE', 'ALERTE' } | Sort-Object { $order[$_.Niveau] })
             if ($alerts.Count) {
                 '<div class="card attention"><h2>Points d''attention</h2><ul>' + (($alerts | ForEach-Object { "<li>$(& $pill $_) $(Format-Cell $_.Constat)</li>" }) -join '') + '</ul></div>'
@@ -1190,7 +1295,7 @@ a{color:var(--bleu);text-decoration:none}a:hover{text-decoration:underline}
             foreach ($sec in ($Sections | Where-Object Tab -eq $tb)) {
                 '<div class="card"><h2>' + (Format-Cell $sec.Title) + '</h2>'
                 if ($sec.Html) { '<div class="scroll">' + $sec.Html + '</div>' }
-                elseif ($sec.Data.Count) { '<div class="scroll">' + (ConvertTo-HtmlTable $sec.Data $sec.Marks) + '</div>' } else { '<p class="vide">Aucune donnée</p>' }
+                elseif ($sec.Data.Count) { '<div class="scroll">' + (ConvertTo-HtmlTable $sec.Data $sec.Marks $sec.Merge $sec.MergeKey) + '</div>' } else { '<p class="vide">Aucune donnée</p>' }
                 if ($sec.Note) { '<p class="note">' + ((Format-Cell $sec.Note) -replace "`n", '<br>') + '</p>' }
                 '</div>'
             }
@@ -1204,9 +1309,14 @@ a{color:var(--bleu);text-decoration:none}a:hover{text-decoration:underline}
         '</section>'
     }
 
+    # Crédit : logo (SVG intégré en data URI), auteur, licence et dépôt
+    $enc  = { param([string]$T) [System.Net.WebUtility]::HtmlEncode($T) }
+    $logo = if ($LogoSvg.Trim()) { "<a href=""$(& $enc $AuthorUrl)"" target=""_blank"" rel=""noopener""><img alt=""WinAppack"" src=""data:image/svg+xml;base64,$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($LogoSvg.Trim())))""></a>" } else { '' }
+    $credit = "<div class=""credit""><div><a href=""$(& $enc $AuthorUrl)"" target=""_blank"" rel=""noopener""><b>Auteur : $(& $enc $AuthorName)</b></a><br>" +
+              "$(& $enc $License) &#183; <a href=""$(& $enc $RepoUrl)"" target=""_blank"" rel=""noopener"">Code source sur GitHub</a></div>$logo</div>"
     "<!DOCTYPE html><html lang=""fr""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width, initial-scale=1"">" +
     "<title>$(Format-Cell $Title)</title><style>$css</style></head><body>" +
-    "<header><h1>$(Format-Cell $Title)</h1><p class=""meta"">$(Format-Cell $Meta)</p><nav class=""tabs"">$($nav -join '')</nav></header>" +
+    "<header><div class=""top""><div><h1>$(Format-Cell $Title)</h1><p class=""meta"">$(Format-Cell $Meta)</p></div>$credit</div><nav class=""tabs"">$($nav -join '')</nav></header>" +
     "<main>$($panels -join "`n")</main><script>$js</script></body></html>"
 }
 #endregion
@@ -1270,24 +1380,25 @@ $SUPs = Get-RoleServer 'SMS Software Update Point'
 Invoke-Check "Prérequis d'exécution" -Tab 'Site' {
     # Poste d'exécution
     $elev   = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    $gpoMod = [bool](Get-Module -ListAvailable GroupPolicy)
     $env0 = @(
         [pscustomobject]@{ Element = 'Compte';                        Valeur = $CurrentUser; Impact = '' }
         [pscustomobject]@{ Element = 'Poste';                         Valeur = $env:COMPUTERNAME; Impact = '' }
         [pscustomobject]@{ Element = 'PowerShell lancé en administrateur'; Valeur = $(if ($elev) { 'Oui' } else { 'Non' }); Impact = $(if ($elev) { '' } else { 'Accès refusé possible sur ce poste s''il est lui-même serveur SCCM (WMI, partages locaux)' }) }
-        [pscustomobject]@{ Element = 'Module GroupPolicy (RSAT)';     Valeur = $(if ($gpoMod) { 'Présent' } else { 'Absent' }); Impact = $(if ($gpoMod) { '' } else { 'Onglet GPO non contrôlé' }) }
         [pscustomobject]@{ Element = 'Console SCCM (traduction des codes d''erreur)'; Valeur = $(if ($SrsLoaded) { 'Présente' } else { 'Absente' }); Impact = $(if ($SrsLoaded) { '' } else { 'Codes d''erreur traduits par la table interne du script seulement' }) }
         [pscustomobject]@{ Element = 'Serveur de site';               Valeur = "$SiteServer ($SiteServerSource)"; Impact = '' }
         [pscustomobject]@{ Element = 'Fournisseur SMS';               Valeur = "$($prov.Machine) ($ProvProtocol)"; Impact = '' }
         [pscustomobject]@{ Element = 'Base SQL';                      Valeur = "$SqlServer / $Database ($SqlSource)"; Impact = '' })
-    Add-Section 'Prérequis : poste et compte d''exécution' $env0 -Red @{ Valeur = { $_.Impact } }
 
     # Serveurs SCCM hors DP seuls (site, fournisseur, SQL, MP, SUP...) : WMI d'administration (root\cimv2) et partage administratif
     $minor = 'SMS Distribution Point', 'SMS Site System', 'SMS Component Server'
     $sqlHost = ($SqlServer -split '[\\,]')[0]
     $byHost = @{}
     foreach ($r in $Roles) { $h = ([string]$r.Server).Split('.')[0].ToUpper(); if (-not $byHost.ContainsKey($h)) { $byHost[$h] = [pscustomobject]@{ Fqdn = [string]$r.Server; Roles = New-Object System.Collections.Generic.List[string] } }; if (-not $byHost[$h].Roles.Contains([string]$r.Role)) { $byHost[$h].Roles.Add([string]$r.Role) } }
-    foreach ($h in @($SiteServer, $prov.Machine, $sqlHost)) { $k = $h.Split('.')[0].ToUpper(); if (-not $byHost.ContainsKey($k)) { $byHost[$k] = [pscustomobject]@{ Fqdn = $h; Roles = New-Object System.Collections.Generic.List[string] } } }
+    foreach ($h in @(@($SiteServer, ''), @($prov.Machine, 'SMS Provider'), @($sqlHost, 'SQL Server'))) {
+        $k = $h[0].Split('.')[0].ToUpper()
+        if (-not $byHost.ContainsKey($k)) { $byHost[$k] = [pscustomobject]@{ Fqdn = $h[0]; Roles = New-Object System.Collections.Generic.List[string] } }
+        if ($h[1] -and -not $byHost[$k].Roles.Contains($h[1])) { $byHost[$k].Roles.Add($h[1]) }
+    }
     $targets = @($byHost.Keys | Where-Object { $k = $_; ($byHost[$k].Roles | Where-Object { $_ -notin $minor }) -or $k -in @($SiteServer, $prov.Machine, $sqlHost | ForEach-Object { $_.Split('.')[0].ToUpper() }) } | Sort-Object)
     $acc = foreach ($k in $targets) {
         $srv = $byHost[$k].Fqdn
@@ -1307,25 +1418,23 @@ Invoke-Check "Prérequis d'exécution" -Tab 'Site' {
         $impact = @()
         if ($wmi -notlike 'OK*') { $impact += 'charge, services, version OS, tâches planifiées, WsusPool et SUSDB non lus' }
         if ($share -ne 'OK')     { $impact += 'inbox, configuration IIS (WsusPool, xpress) non lues' }
+        $ports = if ($wmi -eq 'Injoignable') { " ; ports WinRM 5985 et RPC 135 fermés" } else { '' }
         [pscustomobject]@{
-            Serveur     = $k
-            Roles       = (($byHost[$k].Roles | ForEach-Object { $_ -replace '^SMS ' }) | Sort-Object) -join ', '
-            WinRM_5985  = $wsm
-            RPC_135     = $rpc
-            WMI_Admin   = $wmi
-            PartageC    = $share
-            Impact      = $impact -join ' ; '
+            Element  = "Accès administrateur à $k ($((($byHost[$k].Roles | ForEach-Object { $_ -replace '^SMS ' }) | Sort-Object) -join ', '))"
+            Valeur   = "WMI : $wmi ; partage C$ : $share$ports"
+            Impact   = $impact -join ' ; '
+            _Wmi     = $wmi
+            _Partage = $share
+            _Srv     = $k
         }
     }
-    Add-Section "Prérequis : accès du compte aux serveurs SCCM (hors DP seuls)" $acc -Red @{
-        WMI_Admin = { $_.WMI_Admin -notlike 'OK*' }; PartageC = { $_.PartageC -ne 'OK' }; WinRM_5985 = { -not $_.WinRM_5985 -and -not $_.RPC_135 } } `
-        -Note ("Lecture seule. WMI_Admin : requête WMI d'administration (root\cimv2) par WinRM puis DCOM ; PartageC : accès au partage administratif C$. " +
+    Add-Section 'Prérequis pour la génération du rapport' (@($env0) + @($acc)) -Red @{ Valeur = { $_.Impact } } `
+        -Note ("Lecture seule. Accès administrateur : requête WMI d'administration (root\cimv2) par WinRM puis DCOM, et accès au partage administratif C$, sur les serveurs SCCM hors DP seuls. " +
                "Les deux exigent que le compte $CurrentUser soit administrateur local du serveur. Les données SCCM (fournisseur SMS, base SQL) restent lisibles avec un rôle SCCM et un accès en lecture à la base.`n" +
-               "Pour un contrôle complet : ajouter le compte (ou un groupe dont il est membre) aux Administrateurs locaux des serveurs concernés, et lancer PowerShell en administrateur si le poste d'exécution est lui-même serveur SCCM.")
-    $denied = @($acc | Where-Object { $_.WMI_Admin -notlike 'OK*' -or $_.PartageC -ne 'OK' })
-    if ($denied.Count) { Add-Finding ALERTE 'Prérequis' "Accès administrateur incomplet pour $CurrentUser sur $(($denied.Serveur) -join ', ') : certains contrôles seront partiels (voir Site > Prérequis)" }
+               "Pour un rapport complet : ajouter le compte (ou un groupe dont il est membre) aux Administrateurs locaux des serveurs concernés, et lancer PowerShell en administrateur si le poste d'exécution est lui-même serveur SCCM.")
+    $denied = @($acc | Where-Object { $_._Wmi -notlike 'OK*' -or $_._Partage -ne 'OK' })
+    if ($denied.Count) { Add-Finding ALERTE 'Prérequis' "Accès administrateur incomplet pour $CurrentUser sur $(($denied | ForEach-Object { $_._Srv }) -join ', ') : certains contrôles seront partiels (voir Site > Prérequis)" }
     if (-not $elev)  { Add-Finding INFO 'Prérequis' 'PowerShell non lancé en administrateur' }
-    if (-not $gpoMod) { Add-Finding INFO 'Prérequis' 'Module GroupPolicy absent : contrôle GPO ignoré' }
 }
 #endregion
 
@@ -1509,6 +1618,132 @@ Invoke-Check 'Points de distribution' -Tab 'Distribution' {
     if ($orphan) { Add-Finding INFO 'Limites' "$orphan limites ne sont dans aucun groupe de limites" }
 }
 
+# Clients rattachés à chaque groupe de limites : estimation d'après les sous-réseaux, adresses IPv4, préfixes IPv6 et site AD
+# des clients connus de SCCM (découverte, pulsation d'inventaire), comparés aux limites de chaque groupe
+Invoke-Check 'Groupes de limites' -Tab 'Distribution' {
+    $bgs = @{}; foreach ($g in (Get-CimInstance -CimSession $ProvSession -Namespace $Ns -ClassName SMS_BoundaryGroup)) { $bgs[[int]$g.GroupID] = $g }
+    $bnd = @{}; foreach ($b in (Get-CimInstance -CimSession $ProvSession -Namespace $Ns -ClassName SMS_Boundary)) { $bnd[[int]$b.BoundaryID] = $b }
+    $mem = @(Get-CimInstance -CimSession $ProvSession -Namespace $Ns -ClassName SMS_BoundaryGroupMembers)
+    $ssy = @(Get-CimInstance -CimSession $ProvSession -Namespace $Ns -ClassName SMS_BoundaryGroupSiteSystems)
+
+    # Adresse IPv4 en nombre (null si invalide)
+    $ipNum = { param([string]$Ip)
+        $p = $Ip.Trim().Split('.')
+        if ($p.Count -ne 4) { return $null }
+        $n = [int64]0
+        foreach ($x in $p) { $v = 0; if (-not [int]::TryParse($x, [ref]$v) -or $v -lt 0 -or $v -gt 255) { return $null }; $n = $n * 256 + $v }
+        $n }
+    # Index des limites : sous-réseau, site AD et préfixe IPv6 par valeur ; plages IP par tranche /16
+    $bySub = @{}; $bySite = @{}; $byV6 = @{}; $ranges = @{}; $vpn = 0; $nbLim = @{}
+    $addIdx = { param($Idx, [string]$Key, [int]$Gid) $k = $Key.Trim().ToLower(); if (-not $Idx.ContainsKey($k)) { $Idx[$k] = New-Object System.Collections.Generic.HashSet[int] }; [void]$Idx[$k].Add($Gid) }
+    foreach ($m in $mem) {
+        $b = $bnd[[int]$m.BoundaryID]
+        if (-not $b) { continue }
+        $gid = [int]$m.GroupID; $v = ([string]$b.Value).Trim()
+        $nbLim[$gid] = [int]$nbLim[$gid] + 1
+        switch ([int]$b.BoundaryType) {
+            0 { & $addIdx $bySub $v $gid }
+            1 { & $addIdx $bySite $v $gid }
+            2 { & $addIdx $byV6 $v $gid }
+            3 {
+                $a = $v.Split('-')
+                if ($a.Count -ne 2) { break }
+                $lo = & $ipNum $a[0]; $hi = & $ipNum $a[1]
+                if ($null -eq $lo -or $null -eq $hi -or $hi -lt $lo) { break }
+                $r = [pscustomobject]@{ Lo = $lo; Hi = $hi; G = $gid }
+                for ($h = $lo -shr 16; $h -le ($hi -shr 16); $h++) {
+                    if (-not $ranges.ContainsKey([int]$h)) { $ranges[[int]$h] = New-Object System.Collections.Generic.List[object] }
+                    $ranges[[int]$h].Add($r)
+                }
+            }
+            4 { $vpn++ }
+        }
+    }
+
+    # Clients actifs et leurs informations réseau
+    $act = 'JOIN v_R_System s ON s.ResourceID = x.ResourceID AND s.Client0 = 1 AND ISNULL(s.Obsolete0,0) = 0 AND ISNULL(s.Decommissioned0,0) = 0'
+    $cli = @(Invoke-Sql "SELECT s.ResourceID, s.Netbios_Name0 AS Nom, s.AD_Site_Name0 AS SiteAD, CASE WHEN s.Operating_System_Name_and0 LIKE '%Server%' THEN 1 ELSE 0 END AS Srv FROM v_R_System s WHERE s.Client0 = 1 AND ISNULL(s.Obsolete0,0) = 0 AND ISNULL(s.Decommissioned0,0) = 0")
+    $sub = @(Invoke-Sql "SELECT x.ResourceID, x.IP_Subnets0 AS V FROM v_RA_System_IPSubnets x $act")
+    $ips = @(Invoke-Sql "SELECT x.ResourceID, x.IP_Addresses0 AS V FROM v_RA_System_IPAddresses x $act WHERE x.IP_Addresses0 LIKE '%.%.%.%' AND x.IP_Addresses0 NOT LIKE '%:%'")
+    $v6  = @(if ($byV6.Count) { try { Invoke-Sql "SELECT x.ResourceID, x.IPv6_Prefixes0 AS V FROM v_RA_System_IPv6Prefixes x $act" } catch { } })
+
+    # Rattachement : un client peut appartenir à plusieurs groupes
+    $cg = @{}
+    $link = { param([int]$Rid, $Gids) if (-not $cg.ContainsKey($Rid)) { $cg[$Rid] = New-Object System.Collections.Generic.HashSet[int] }; foreach ($g in $Gids) { [void]$cg[$Rid].Add([int]$g) } }
+    $subOf = @{}
+    foreach ($r in $sub) {
+        $rid = [int]$r.ResourceID; $k = ([string]$r.V).Trim().ToLower()
+        if (-not $subOf.ContainsKey($rid)) { $subOf[$rid] = New-Object System.Collections.Generic.List[string] }
+        $subOf[$rid].Add(([string]$r.V).Trim())
+        if ($bySub.ContainsKey($k)) { & $link $rid $bySub[$k] }
+    }
+    foreach ($c in $cli) { if ($c.SiteAD) { $k = ([string]$c.SiteAD).Trim().ToLower(); if ($bySite.ContainsKey($k)) { & $link ([int]$c.ResourceID) $bySite[$k] } } }
+    foreach ($r in $ips) {
+        $n = & $ipNum ([string]$r.V)
+        if ($null -eq $n -or -not $ranges.ContainsKey([int]($n -shr 16))) { continue }
+        foreach ($x in $ranges[[int]($n -shr 16)]) { if ($n -ge $x.Lo -and $n -le $x.Hi) { & $link ([int]$r.ResourceID) @($x.G) } }
+    }
+    foreach ($r in $v6) { $k = ([string]$r.V).Trim().ToLower(); if ($byV6.ContainsKey($k)) { & $link ([int]$r.ResourceID) $byV6[$k] } }
+
+    # Clients et serveurs par groupe
+    $srvOf = @{}; foreach ($c in $cli) { $srvOf[[int]$c.ResourceID] = [bool]$c.Srv }
+    $nCli = @{}; $nSrv = @{}
+    foreach ($rid in $cg.Keys) { foreach ($g in $cg[$rid]) { $nCli[$g] = [int]$nCli[$g] + 1; if ($srvOf[$rid]) { $nSrv[$g] = [int]$nSrv[$g] + 1 } } }
+    $sysOf = @{}
+    foreach ($x in $ssy) {
+        $g = [int]$x.GroupID
+        if (-not $sysOf.ContainsKey($g)) { $sysOf[$g] = New-Object System.Collections.Generic.List[string] }
+        $n = (Get-NalServer $x.ServerNALPath).Split('.')[0].ToUpper()
+        if (-not $sysOf[$g].Contains($n)) { $sysOf[$g].Add($n) }
+    }
+    $tot = $cli.Count
+    $rows = foreach ($g in $bgs.Keys) {
+        $sys = @($sysOf[$g] | Sort-Object)
+        [pscustomobject]@{
+            GroupeLimites   = [string]$bgs[$g].Name
+            Limites         = [int]$nbLim[$g]
+            Clients         = [int]$nCli[$g]
+            Clients_Pct     = if ($tot) { [math]::Round([int]$nCli[$g] / $tot * 100, 1) } else { $null }
+            DontServeurs    = [int]$nSrv[$g]
+            ServeursDeSite  = if ($sys.Count) { (($sys | Select-Object -First 8) -join ', ') + $(if ($sys.Count -gt 8) { " ... (+$($sys.Count - 8))" }) } else { 'Aucun' }
+            AttributionSite = if ($bgs[$g].DefaultSiteCode) { [string]$bgs[$g].DefaultSiteCode } else { 'Non' }
+        }
+    }
+    $out  = @($cli | Where-Object { -not $cg.ContainsKey([int]$_.ResourceID) })
+    $rows = @($rows) + [pscustomobject]@{ GroupeLimites = 'Aucun groupe de limites'; Limites = $null; Clients = $out.Count
+                                           Clients_Pct = if ($tot) { [math]::Round($out.Count / $tot * 100, 1) } else { $null }
+                                           DontServeurs = @($out | Where-Object Srv).Count; ServeursDeSite = $null; AttributionSite = $null }
+    Add-Section 'Groupes de limites : clients rattachés' ($rows | Sort-Object @{ e = { $_.GroupeLimites -eq 'Aucun groupe de limites' } }, @{ e = 'Clients'; Descending = $true }, GroupeLimites) -Red @{
+        ServeursDeSite = { $_.ServeursDeSite -eq 'Aucun' -and $_.Clients -gt 0 }
+        Clients        = { $_.GroupeLimites -eq 'Aucun groupe de limites' -and $_.Clients -gt 0 }
+        Clients_Pct    = { $_.GroupeLimites -eq 'Aucun groupe de limites' -and $_.Clients -gt 0 } } `
+        -Bold { $_.GroupeLimites -eq 'Aucun groupe de limites' } `
+        -Note ("Estimation pour les $tot clients actifs : sous-réseaux, adresses IPv4, préfixes IPv6 et site AD connus de SCCM (découverte et pulsation d'inventaire), comparés aux limites de chaque groupe. " +
+               "Un client peut appartenir à plusieurs groupes. Un portable peut être ailleurs au moment où il contacte le site : la colonne « Groupe(s) de limites » de la console (nœud Appareils) donne sa dernière position réelle. " +
+               "ServeursDeSite : DP, SUP, MP... référencés par le groupe, rouge si le groupe a des clients mais aucun serveur. AttributionSite : code du site attribué automatiquement aux nouveaux clients, ou Non." +
+               $(if ($vpn) { " $vpn limite(s) VPN non évaluée(s) : le rattachement VPN n'est connu que du client." } else { '' }))
+    if ($out.Count) {
+        Add-Finding ALERTE 'Limites' ("$($out.Count) clients actifs ($([math]::Round($out.Count / [math]::Max($tot, 1) * 100, 1)) %) ne sont dans aucun groupe de limites d'après leur réseau : " +
+                                     "ils se rabattent sur le groupe de limites par défaut du site au lieu des serveurs de leur réseau. Ajouter leurs sous-réseaux ou plages IP à un groupe de limites.")
+        $outRows = $out | Group-Object { ((@($subOf[[int]$_.ResourceID]) | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' } | Sort-Object -Unique) -join ', ') + '|' + [string]$_.SiteAD } | ForEach-Object {
+            $p = $_.Name.Split('|')
+            [pscustomobject]@{
+                SousReseaux = if ($p[0]) { $p[0] } else { '(inconnu)' }
+                SiteAD      = if ($p[1]) { $p[1] } else { '(inconnu)' }
+                Clients     = $_.Count
+                Exemples    = (($_.Group | Sort-Object Nom | Select-Object -First 5 | ForEach-Object Nom) -join ', ') + $(if ($_.Count -gt 5) { ', ...' })
+            }
+        } | Sort-Object Clients -Descending | Select-Object -First $Top
+        Add-Section 'Groupes de limites : clients hors de tout groupe, par réseau' $outRows `
+            -Note "Regroupés par sous-réseaux IPv4 et site AD connus ($Top premières lignes). Créer une limite (sous-réseau, plage IP ou site AD) correspondant à ces réseaux dans le groupe de limites des serveurs les plus proches."
+    }
+    foreach ($r in ($rows | Where-Object { $_.ServeursDeSite -eq 'Aucun' -and $_.Clients -gt 0 })) {
+        Add-Finding ALERTE 'Limites' "Groupe de limites '$($r.GroupeLimites)' : $($r.Clients) clients mais aucun serveur de site référencé (contenu et mises à jour obtenus uniquement par repli)"
+    }
+    $empty = @($rows | Where-Object { $_.Limites -gt 0 -and $_.Clients -eq 0 }).Count
+    if ($empty) { Add-Finding INFO 'Limites' "$empty groupe(s) de limites avec des limites mais aucun client rattaché (limites obsolètes ou réseau sans client SCCM)" }
+}
+
 Invoke-Check 'Distribution des contenus' -Tab 'Distribution' {
     # États de v_PackageStatusDistPointsSumm (SMS_PackageStatusDistPointsSummarizer)
     $stateName = @{ 0 = 'Installé'; 1 = 'Installation en attente'; 2 = 'Installation, nouvelle tentative'; 3 = 'Échec installation'
@@ -1590,6 +1825,10 @@ Invoke-Check 'Points de gestion' -Tab 'Distribution' {
 #region 3b. Sources des contenus
 Invoke-Check 'Sources des contenus' -Tab 'Sources' {
     if ($SkipSources) { Add-Finding INFO 'Sources' 'Contrôle des partages de sources désactivé (-SkipSources)'; return }
+    $TabNotice['Sources'] = @('Avant toute suppression',
+        ("Les répertoires listés ici ne sont plus référencés par aucun objet SCCM, mais ils peuvent encore servir ailleurs : script, GPO, autre outil de déploiement, " +
+         "archive, ancienne version à restaurer. Ne supprimez rien si vous n'êtes pas totalement sûr. En cas de doute, renommez ou déplacez d'abord le répertoire " +
+         "dans un dossier d'archive pendant quelques semaines, puis supprimez-le si personne ne l'a réclamé. Le script, lui, ne supprime rien."))
 
     # Chemin normalisé : barres obliques inverses, sans doublon ni barre finale
     $norm = { param($p)
@@ -2671,6 +2910,149 @@ Invoke-Check "PC de l'AD absents de SCCM" -Tab 'Clients' {
 }
 #endregion
 
+#region 7a. Paramètres client réellement appliqués
+# Pour chaque poste, SCCM retient pour chaque groupe de paramètres (composant) le paramètre client le plus prioritaire
+# (numéro le plus petit) qui le configure parmi ceux déployés sur ses regroupements ; à défaut, les paramètres par défaut.
+Invoke-Check 'Paramètres client' -Tab 'Clients' {
+    $all = @(Get-CimInstance -CimSession $ProvSession -Namespace $Ns -ClassName SMS_ClientSettings -ErrorAction Stop)
+    $dev = @($all | Where-Object { [int]$_.Type -eq 1 } | Sort-Object { [int]$_.Priority })
+    $nbUser = @($all | Where-Object { [int]$_.Type -eq 2 }).Count
+    if (-not $dev.Count) { Add-Finding INFO 'Paramètres client' "Aucun paramètre client personnalisé pour les appareils : les paramètres par défaut s'appliquent à tous les postes"; return }
+    $asg = @(Get-CimInstance -CimSession $ProvSession -Namespace $Ns -ClassName SMS_ClientSettingsAssignment)
+
+    # Nom lisible d'un composant d'après sa classe (SMS_*Config) ; classe inconnue : nom de la classe découpé
+    $names = @{
+        SMS_PolicyAgentConfig = 'Stratégie client'; SMS_ConfigMgrClientAgentConfig = 'Agent ordinateur'; SMS_ClientRestartAgentConfig = "Redémarrage de l'ordinateur"
+        SMS_HardwareInventoryAgentConfig = 'Inventaire matériel'; SMS_SoftwareInventoryAgentConfig = 'Inventaire logiciel'; SMS_SoftwareMeteringAgentConfig = 'Contrôle de logiciel'
+        SMS_SoftwareUpdatesAgentConfig = 'Mises à jour logicielles'; SMS_RemoteToolsAgentConfig = 'Outils à distance'; SMS_PowerManagementAgentConfig = "Gestion de l'alimentation"
+        SMS_EndpointProtectionAgentConfig = 'Endpoint Protection'; SMS_BITS2Config = 'Transfert intelligent en arrière-plan (BITS)'; SMS_ApplicationManagementAgentConfig = 'Déploiement logiciel'
+        SMS_TargetingAgentConfig = 'Affinité entre utilisateur et appareil'; SMS_StateSystemConfig = "Messages d'état"; SMS_CloudAgentConfig = 'Services cloud'
+        SMS_ClientResourcesConfig = 'Ressources du client'; SMS_BigGreenButtonConfig = 'Notification du client'; SMS_MobileDeviceAgentConfig = 'Inscription'
+    }
+    $label = { param([string]$Cls)
+        if ($names.ContainsKey($Cls)) { return $names[$Cls] }
+        switch -Regex ($Cls) {
+            'Compliance|ConfigurationManagement|DCM' { return 'Paramètres de compatibilité' }
+            'Cache'                                  { return 'Paramètres du cache client' }
+            'SoftwareCenter'                         { return 'Centre logiciel' }
+            'DeliveryOptimization'                   { return 'Optimisation de la distribution' }
+            'Metered|NetworkCost'                    { return "Connexions Internet facturées à l'usage" }
+            'Diagnostic|Telemetry|Analytics'         { return 'Données de diagnostic' }
+        }
+        (($Cls -replace '^SMS_', '' -replace '(Agent)?Config$', '') -creplace '(?<=[a-z])(?=[A-Z])', ' ') }
+
+    # Composants de chaque paramètre (propriété différée AgentConfigurations : relecture de l'instance)
+    $set = foreach ($c in $dev) {
+        $full = try { Get-CimInstance -InputObject $c -ErrorAction Stop } catch { $c }
+        $comp = @($full.AgentConfigurations | Where-Object { $_ } | ForEach-Object { & $label ([string]$_.CimSystemProperties.ClassName) } | Sort-Object -Unique)
+        $col  = @($asg | Where-Object { [int]$_.ClientSettingsID -eq [int]$c.SettingsID })
+        [pscustomobject]@{ Id = [int]$c.SettingsID; Priorite = [int]$c.Priority; Nom = [string]$c.Name; Comp = $comp
+                           Colls = @($col | ForEach-Object { [string]$_.CollectionID }); NomsColl = @($col | ForEach-Object { [string]$_.CollectionName } | Sort-Object) }
+    }
+    $byId = @{}; foreach ($x in $set) { $byId[$x.Id] = $x }
+
+    # Paramètres déployés sur chaque client actif (via ses regroupements)
+    $tot   = [int](Invoke-Sql 'SELECT COUNT(*) AS N FROM v_R_System WHERE Client0 = 1 AND ISNULL(Obsolete0,0) = 0 AND ISNULL(Decommissioned0,0) = 0').N
+    $colls = @($set | ForEach-Object { $_.Colls } | Sort-Object -Unique)
+    $setOf = @{}
+    if ($colls.Count) {
+        $sByColl = @{}; foreach ($x in $set) { foreach ($cid in $x.Colls) { if (-not $sByColl.ContainsKey($cid)) { $sByColl[$cid] = @() }; $sByColl[$cid] += $x.Id } }
+        foreach ($r in (Invoke-Sql @"
+SELECT DISTINCT fcm.CollectionID, fcm.ResourceID FROM v_FullCollectionMembership fcm
+JOIN v_R_System s ON s.ResourceID = fcm.ResourceID AND s.Client0 = 1 AND ISNULL(s.Obsolete0,0) = 0 AND ISNULL(s.Decommissioned0,0) = 0
+WHERE fcm.CollectionID IN ($(ConvertTo-SqlList $colls))
+"@)) {
+            $rid = [int]$r.ResourceID
+            if (-not $setOf.ContainsKey($rid)) { $setOf[$rid] = New-Object System.Collections.Generic.HashSet[int] }
+            foreach ($sid in $sByColl[[string]$r.CollectionID]) { [void]$setOf[$rid].Add($sid) }
+        }
+    }
+
+    # Paramètre gagnant par composant et par poste ; masquages (paramètre ciblé mais supplanté par un plus prioritaire)
+    $comps = @($set | ForEach-Object { $_.Comp } | Sort-Object -Unique)
+    $win = @{}; $tgt = @{}; $mask = @{}; $anyWin = @{}
+    # Calcul par combinaison de paramètres (peu nombreuses), pondéré par le nombre de postes concernés
+    $sigs = @{}
+    foreach ($rid in $setOf.Keys) { $k = (@($setOf[$rid]) | Sort-Object) -join ','; $sigs[$k] = [int]$sigs[$k] + 1 }
+    foreach ($sig in $sigs.Keys) {
+        $cnt  = $sigs[$sig]
+        $list = @($sig.Split(',') | ForEach-Object { $byId[[int]$_] } | Sort-Object Priorite)
+        foreach ($x in $list) { $tgt[$x.Id] = [int]$tgt[$x.Id] + $cnt }
+        $wonHere = @{}
+        foreach ($cp in $comps) {
+            $w = $list | Where-Object { $_.Comp -contains $cp } | Select-Object -First 1
+            $k = "$cp|$(if ($w) { $w.Id } else { 0 })"
+            $win[$k] = [int]$win[$k] + $cnt
+            if (-not $w) { continue }
+            $wonHere[$w.Id] = $true
+            foreach ($l in ($list | Where-Object { $_.Comp -contains $cp -and $_.Id -ne $w.Id })) { $mk = "$cp`t$($l.Id)`t$($w.Id)"; $mask[$mk] = [int]$mask[$mk] + $cnt }
+        }
+        foreach ($id in $wonHere.Keys) { $anyWin[$id] = [int]$anyWin[$id] + $cnt }
+    }
+    $rest = [math]::Max($tot - $setOf.Count, 0)   # clients sans paramètre personnalisé : tout par défaut
+    foreach ($cp in $comps) { $win["$cp|0"] = [int]$win["$cp|0"] + $rest }
+
+    # Liste des paramètres, du plus prioritaire au moins prioritaire, puis les paramètres par défaut
+    # Composant en gras ; entre parenthèses, nombre de postes et regroupements du paramètre plus prioritaire qui le remplace
+    $collsOf = { param($Ids) $c = New-Object System.Collections.Generic.List[string]; foreach ($i in $Ids) { foreach ($n in $byId[[int]$i].NomsColl) { if (-not $c.Contains($n)) { $c.Add($n) } } }; ,$c }
+    $fmtComp = { param([string]$Cp, [int]$N, $Colls)
+        if ($N -le 0) { return "**$Cp**" }
+        $cl = @($Colls)
+        "**$Cp** (ne s'applique pas pour $N poste$(if ($N -gt 1) { 's' }) : " + (($cl | Select-Object -First 3) -join ', ') + $(if ($cl.Count -gt 3) { ', ...' }) + ')' }
+    $list = foreach ($x in $set) {
+        $txt = foreach ($cp in $x.Comp) {
+            $n = 0; $wins = @()
+            foreach ($k in $mask.Keys) { if ($k.StartsWith("$cp`t$($x.Id)`t")) { $n += $mask[$k]; $wins += [int]$k.Split("`t")[2] } }
+            & $fmtComp $cp $n (& $collsOf $wins)
+        }
+        [pscustomobject]@{
+            Priorite      = $x.Priorite
+            Parametre     = $x.Nom
+            Regroupements = if ($x.NomsColl.Count) { (($x.NomsColl | Select-Object -First 6) -join "`n") + $(if ($x.NomsColl.Count -gt 6) { "`n... (+$($x.NomsColl.Count - 6))" }) } else { 'Non déployé' }
+            PostesCibles  = [int]$tgt[$x.Id]
+            Composants    = @($txt) -join "`n"
+            _Effet        = [int]$anyWin[$x.Id]
+            _Masques      = @($x.Comp | Where-Object { [int]$tgt[$x.Id] -gt 0 -and [int]$win["$_|$($x.Id)"] -eq 0 })
+        }
+    }
+    # Paramètres par défaut : tous les groupes de paramètres de la console (et ceux vus dans les paramètres personnalisés)
+    $allComp = @('Affinité entre utilisateur et appareil', 'Agent ordinateur', 'Centre logiciel', "Connexions Internet facturées à l'usage", 'Contrôle de logiciel',
+                 'Déploiement logiciel', 'Endpoint Protection', "Gestion de l'alimentation", 'Inscription', 'Inventaire logiciel', 'Inventaire matériel', "Messages d'état",
+                 'Mises à jour logicielles', 'Optimisation de la distribution', 'Outils à distance', 'Paramètres de compatibilité', 'Paramètres du cache client',
+                 "Redémarrage de l'ordinateur", 'Services cloud', 'Stratégie client', 'Transfert intelligent en arrière-plan (BITS)') + $comps | Sort-Object -Unique
+    $defTxt = foreach ($cp in $allComp) {
+        $wins = @($set | Where-Object { [int]$win["$cp|$($_.Id)"] -gt 0 } | ForEach-Object { $_.Id })
+        $n = if ($comps -contains $cp) { $tot - [int]$win["$cp|0"] } else { 0 }   # composant configuré par aucun paramètre personnalisé : défaut partout
+        & $fmtComp $cp $n (& $collsOf $wins)
+    }
+    $defPrio = try { [int](@(Get-CimInstance -CimSession $ProvSession -Namespace $Ns -ClassName SMS_ClientSettingsDefault -ErrorAction Stop)[0].Priority) } catch { 10000 }
+    if (-not $defPrio) { $defPrio = 10000 }
+    $list = @($list) + [pscustomobject]@{
+        Priorite      = $defPrio
+        Parametre     = 'Paramètres client par défaut'
+        Regroupements = 'Tous les clients'
+        PostesCibles  = $tot
+        Composants    = @($defTxt) -join "`n"
+        _Effet        = $tot
+        _Masques      = @()
+    }
+    Add-Section 'Clients : paramètres client (appareils)' $list -Before 'Clients : espace libre' -Red @{
+        Regroupements = { $_.Regroupements -eq 'Non déployé' }; PostesCibles = { $_.PostesCibles -eq 0 }
+        Composants    = { $_.PostesCibles -gt 0 -and $_._Effet -eq 0 } } `
+        -Note ("Du plus prioritaire (numéro le plus petit) au moins prioritaire. Pour chaque composant, un poste applique le paramètre le plus prioritaire qui configure ce composant " +
+               "parmi ceux déployés sur ses regroupements. Les paramètres par défaut s'appliquent à tous les clients, pour chaque composant qu'aucun paramètre personnalisé déployé sur le poste ne configure. " +
+               "« ne s'applique pas pour N postes : regroupements » : postes ciblés sur lesquels un paramètre plus prioritaire, déployé sur ces regroupements, configure le même composant. Composants en rouge : paramètre sans aucun effet. " +
+               "PostesCibles : clients actifs ($tot au total) membres d'au moins un regroupement ciblé. Certains réglages se cumulent au lieu de se remplacer (types de fichiers de l'inventaire logiciel). " +
+               "Pour un poste précis : console, nœud Appareils, Paramètres client > Paramètres client résultants." +
+               $(if ($nbUser) { " $nbUser paramètre(s) client utilisateur non pris en compte ici." } else { '' }))
+    foreach ($x in ($list | Where-Object { $_.Parametre -ne 'Paramètres client par défaut' })) {
+        if ($x.Regroupements -eq 'Non déployé') { Add-Finding INFO 'Paramètres client' "'$($x.Parametre)' (priorité $($x.Priorite)) n'est déployé sur aucun regroupement" }
+        elseif ($x.PostesCibles -gt 0 -and $x._Effet -eq 0) { Add-Finding ALERTE 'Paramètres client' "'$($x.Parametre)' (priorité $($x.Priorite)) ne s'applique sur aucun poste : tous ses composants sont remplacés par des paramètres plus prioritaires" }
+        elseif ($x._Masques.Count) { Add-Finding INFO 'Paramètres client' "'$($x.Parametre)' : composant(s) sans effet, remplacés sur tous ses postes par un paramètre plus prioritaire : $($x._Masques -join ', ')" }
+    }
+}
+#endregion
+
 #region 7b. Parc matériel
 Invoke-Check 'Parc matériel' -Tab 'Matériel' {
     # Inventaire matériel des postes de travail : seules les classes et colonnes réellement collectées sont interrogées
@@ -2823,7 +3205,7 @@ WHERE s.Client0 = 1 AND ISNULL(s.Obsolete0,0) = 0 AND ISNULL(s.Decommissioned0,0
             UEFI          = Format-Share $g.UEFI
             SecureBoot    = if ($sbG.Count -eq 1) { $sbG[0].Name } else { ($sbG | ForEach-Object { "SecureBoot = $($_.Name) ($($_.Count) poste$(if ($_.Count -gt 1) { 's' }))" }) -join "`n" }
             BIOS          = Get-Majority $g.BIOS
-            EnWindows11   = @($g | Where-Object W11).Count
+            EnW11         = @($g | Where-Object W11).Count
             $colTech      = & $fmtCompat $g 'Compat' 'Raisons'
             _Tri          = $modelSize[$g[0].Cle]
             _Ram          = if ($null -ne $g[0].RamGo) { $g[0].RamGo } else { -1 }
@@ -2850,8 +3232,8 @@ WHERE s.Client0 = 1 AND ISNULL(s.Obsolete0,0) = 0 AND ISNULL(s.Decommissioned0,0
         SecureBoot = { $_.SecureBoot -match '^Non$|= Non' }
         RAM        = { $_.RAM -match '^(\d+)' -and [int]$Matches[1] -lt 4 } }
     $redModel[$colTech] = [scriptblock]::Create("`$_.'$colTech' -match '^(Non|Partiel)'")
-    Add-Section 'Matériel : modèles de postes' $models -Red $redModel `
-        -Note ("Postes de travail clients actifs, une ligne par modèle et quantité de RAM. SecureBoot : état commun aux postes de la ligne, ou nombre de postes par état s'il diffère (rouge si au moins un poste sans Secure Boot). Modèle : nom commercial pour Lenovo (champ Version, repris d'un autre poste du même type de machine s'il est vide), modèle constructeur sinon. " +
+    Add-Section 'Matériel : modèles de postes' $models -Red $redModel -Merge Constructeur, Modele, Reference, Type -MergeKey Constructeur, Modele `
+        -Note ("Postes de travail clients actifs, une ligne par modèle et quantité de RAM ; les colonnes Constructeur à Type sont fusionnées pour les variantes d'un même modèle. SecureBoot : état commun aux postes de la ligne, ou nombre de postes par état s'il diffère (rouge si au moins un poste sans Secure Boot). Modèle : nom commercial pour Lenovo (champ Version, repris d'un autre poste du même type de machine s'il est vide), modèle constructeur sinon. " +
                "Reference : types de machine Lenovo regroupés sous ce nom. RAM : mémoire installée (somme des barrettes si la classe Mémoire physique est collectée, sinon mémoire vue par Windows arrondie à la taille standard). " +
                "Disque : plage observée (disque principal, SSD si son modèle l'indique). TPM : versions présentes. UEFI : Oui, Non ou nombre de postes concernés. BIOS : version la plus fréquente.`n" +
                "$colTech : exigences Microsoft (processeur Intel 8e génération ou plus / AMD Ryzen 2000 hors APU ou plus, TPM 2.0, 4 Go de RAM, 64 Go de disque), un poste déjà en Windows 11 est considéré compatible. " +
@@ -3088,6 +3470,76 @@ JOIN v_TaskSequencePackage ts ON ts.PackageID = r.PackageID
 }
 #endregion
 
+#region 9c. Images de démarrage et ADK
+Invoke-Check 'Images de démarrage' -Tab 'Masterisation' {
+    $boot = @(Get-CimInstance -CimSession $ProvSession -Namespace $Ns -ClassName SMS_BootImagePackage)
+    if (-not $boot.Count) { Add-Finding INFO 'Images de démarrage' 'Aucune image de démarrage'; return }
+
+    # ADK et module WinPE du serveur de site : registre, à défaut inventaire logiciel SCCM
+    $adk = @{}; $adkSrc = 'le registre du serveur de site'
+    try { $adk = Get-AdkInfo $SiteServer } catch { }
+    if (-not $adk.Count) {
+        $adkSrc = "l'inventaire logiciel SCCM"
+        try {
+            foreach ($r in (Invoke-Sql "SELECT DISTINCT arp.DisplayName0 AS N, arp.Version0 AS V FROM v_Add_Remove_Programs arp JOIN v_R_System s ON s.ResourceID = arp.ResourceID WHERE s.Netbios_Name0 = $(ConvertTo-SqlList $SiteServer.Split('.')[0]) AND arp.DisplayName0 LIKE 'Windows Assessment and Deployment Kit%'")) { $adk[[string]$r.N] = [string]$r.V }
+        } catch { }
+    }
+    $bld  = { param([string]$V) if ($V -match '^\d+\.\d+\.(\d+)') { [int]$Matches[1] } else { $null } }
+    $kitV = @($adk.Keys | Where-Object { $_ -notmatch 'Preinstallation' } | ForEach-Object { $adk[$_] } | Sort-Object { [version]($_ -replace '[^\d.]', '') } -Descending)[0]
+    $peV  = @($adk.Keys | Where-Object { $_ -match 'Preinstallation' } | ForEach-Object { $adk[$_] } | Sort-Object { [version]($_ -replace '[^\d.]', '') } -Descending)[0]
+    $peB  = & $bld $(if ($peV) { $peV } else { $kitV })
+
+    # Version de Windows la plus récente parmi les images OS (l'ADK doit lui correspondre)
+    $imgB = @(Get-CimInstance -CimSession $ProvSession -Namespace $Ns -ClassName SMS_ImagePackage | ForEach-Object { & $bld ([string]$_.ImageOSVersion) } | Where-Object { $_ } | Sort-Object -Descending)[0]
+
+    # Séquences de tâches utilisant chaque image de démarrage
+    $useBy = @{}
+    try { foreach ($r in (Invoke-Sql "SELECT BootImageID, COUNT(*) AS N FROM v_TaskSequencePackage WHERE ISNULL(BootImageID,'') <> '' GROUP BY BootImageID")) { $useBy[[string]$r.BootImageID] = [int]$r.N } } catch { }
+
+    $arch = @{ 0 = 'x86'; 5 = 'ARM'; 9 = 'x64'; 12 = 'ARM64' }
+    $rows = foreach ($b in ($boot | Sort-Object Name)) {
+        $ib = & $bld ([string]$b.ImageOSVersion)
+        $a  = $arch[[int]$b.Architecture]
+        $cv = @($b.CimInstanceProperties | Where-Object { $_.Name -match 'ClientVersion' -and $_.Value } | ForEach-Object { [string]$_.Value })[0]
+        [pscustomobject]@{
+            Image               = [string]$b.Name
+            PackageID           = [string]$b.PackageID
+            Architecture        = $a
+            VersionWinPE        = [string]$b.ImageOSVersion
+            ClientSCCM          = $cv
+            Sequences           = [int]$useBy[[string]$b.PackageID]
+            DerniereMiseAJourDP = $b.LastRefreshTime
+            _Etat               = if (-not $peB -or -not $ib) { 'n/d' }
+                                  elseif ($ib -eq $peB) { 'À jour' }
+                                  elseif ($a -eq 'x86') { 'x86 : WinPE 32 bits, non personnalisable' }
+                                  elseif ($ib -lt $peB) { "Plus ancienne que l'ADK" }
+                                  else { "Plus récente que l'ADK" }
+        }
+    }
+    if (-not ($rows | Where-Object ClientSCCM)) { $rows = @($rows | Select-Object * -ExcludeProperty ClientSCCM) }
+    Add-Section 'Masterisation : images de démarrage' $rows -Red @{
+        VersionWinPE = { $_._Etat -notin 'À jour', 'n/d' -and $_.Sequences -gt 0 } } `
+        -Note ("VersionWinPE : version de Windows PE de l'image, comparée (numéro de build) au module WinPE de l'ADK du serveur de site$(if ($peV) { " ($peV, lu dans $adkSrc)" } elseif ($kitV) { " (module WinPE introuvable, ADK $kitV)" } else { ' (ADK introuvable)' }). " +
+               "Toutes les versions 10.1.26100.x de l'ADK livrent le même WinPE 10.0.26100.1 : seul le build est comparé. Sequences : séquences de tâches qui utilisent l'image. VersionWinPE en rouge : image utilisée par une séquence et dont le WinPE ne correspond pas à l'ADK. " +
+               "Plus ancienne que l'ADK : recharger l'image (Images de démarrage > Mettre à jour les points de distribution > Recharger cette image de démarrage avec la version actuelle de Windows PE), " +
+               "ce qui supprime les personnalisations faites hors de SCCM. Images x86 : le dernier WinPE 32 bits est celui de l'ADK Windows 10 version 2004, utilisable mais non personnalisable depuis la console. " +
+               "Mettre à jour l'ADK avant de déployer une nouvelle version de Windows et à chaque mise à jour de SCCM (tableau de prise en charge : https://learn.microsoft.com/intune/configmgr/core/plan-design/configs/support-for-windows-adk), puis recharger les images et mettre à jour les médias.")
+    if (-not $kitV -and -not $peV) { Add-Finding INFO 'Images de démarrage' "ADK introuvable sur $SiteServer (registre et inventaire) : comparaison avec les images de démarrage impossible" }
+    elseif (-not $peV) { Add-Finding ALERTE 'Images de démarrage' "Module WinPE de l'ADK absent sur $SiteServer : les images de démarrage ne peuvent pas être rechargées ni personnalisées" }
+    foreach ($r in ($rows | Where-Object { $_._Etat -notin 'À jour', 'n/d' })) {
+        $lvl = if ($r.Sequences -gt 0 -and $r.Architecture -ne 'x86') { 'ALERTE' } else { 'INFO' }
+        $msg = if ($r.Architecture -eq 'x86') { "image x86 (WinPE 32 bits $($r.VersionWinPE)), non personnalisable avec l'ADK installé" }
+               elseif ($r._Etat -like 'Plus ancienne*') { "WinPE $($r.VersionWinPE) plus ancien que le module WinPE de l'ADK ($peV) : recharger l'image" }
+               else { "WinPE $($r.VersionWinPE) plus récent que le module WinPE de l'ADK ($peV)" }
+        Add-Finding $lvl 'Images de démarrage' "$($r.Image) ($($r.PackageID)) : $msg ; utilisée par $($r.Sequences) séquence(s)"
+    }
+    $adkB = & $bld $kitV
+    if ($adkB -and $imgB -and $imgB - $adkB -gt 100) {
+        Add-Finding ALERTE 'Images de démarrage' "ADK $kitV plus ancien que la version de Windows déployée (build $imgB) : installer l'ADK correspondant à cette version, puis recharger les images de démarrage"
+    }
+}
+#endregion
+
 #region 10. Mises à jour SCCM
 Invoke-Check 'Mises à jour SCCM' -Tab 'Site' {
     $map = @{ 2 = 'Activée'; 262145 = 'Téléchargement en cours'; 262146 = 'Prête à installer'; 327679 = 'Échec téléchargement'
@@ -3121,207 +3573,6 @@ Invoke-Check 'Mises à jour SCCM' -Tab 'Site' {
     }
     foreach ($u in ($pk | Where-Object State -eq 196613)) { Add-Finding ALERTE 'MAJ SCCM' "$($u.Name) : redémarrage requis" }
     if (-not $newer.Count) { Add-Finding OK 'MAJ SCCM' "Aucune mise à jour plus récente que la version du site ($siteVer)" }
-}
-#endregion
-
-#region 11. GPO
-if (-not $SkipGPO) {
-    Invoke-Check 'GPO' -Tab 'GPO' {
-        if (-not (Get-Module -ListAvailable GroupPolicy)) {
-            Add-Finding INFO 'GPO' ("Contrôle GPO ignoré : module GroupPolicy absent de ce poste. Installer la console de gestion des stratégies de groupe " +
-                                   "(serveur : Install-WindowsFeature GPMC ; poste Windows 10/11 : Add-WindowsCapability -Online -Name Rsat.GroupPolicy.Management.Tools~~~~0.0.1.0) ou relancer avec -SkipGPO.")
-            return
-        }
-        Import-Module GroupPolicy -Verbose:$false
-        $rootDse = [adsi]'LDAP://RootDSE'
-        $defNC   = [string]$rootDse.defaultNamingContext
-        $confNC  = [string]$rootDse.configurationNamingContext
-        $dns     = $defNC -replace '^DC=' -replace ',DC=', '.'
-
-        # Liaisons (domaine, OU, sites) lues dans l'attribut gPLink
-        $links = @{}
-        foreach ($base in "LDAP://$defNC", "LDAP://CN=Sites,$confNC") {
-            $ds = New-Object DirectoryServices.DirectorySearcher([adsi]$base, '(gPLink=*)', [string[]]('gplink', 'distinguishedname'))
-            $ds.PageSize = 1000
-            foreach ($r in $ds.FindAll()) {
-                $som = [string]$r.Properties['distinguishedname'][0]
-                foreach ($m in [regex]::Matches([string]$r.Properties['gplink'][0], '\{([0-9a-fA-F-]{36})\}[^;\]]*;(\d)')) {
-                    $id = $m.Groups[1].Value.ToLower()
-                    if (-not $links.ContainsKey($id)) { $links[$id] = New-Object System.Collections.ArrayList }
-                    [void]$links[$id].Add([pscustomobject]@{ SOM = $som; Actif = -not ([int]$m.Groups[2].Value -band 1) })
-                }
-            }
-        }
-
-        # GPO vide = aucune extension côté ordinateur ni utilisateur
-        $ext = @{}
-        $ds = New-Object DirectoryServices.DirectorySearcher([adsi]"LDAP://CN=Policies,CN=System,$defNC", '(objectClass=groupPolicyContainer)',
-                                                            [string[]]('name', 'gpcmachineextensionnames', 'gpcuserextensionnames'))
-        $ds.PageSize = 1000
-        foreach ($r in $ds.FindAll()) {
-            $ext[([string]$r.Properties['name'][0]).Trim('{', '}').ToLower()] = ($r.Properties['gpcmachineextensionnames'].Count + $r.Properties['gpcuserextensionnames'].Count) -gt 0
-        }
-
-        # Valeurs Windows Update recherchées dans Registry.pol (indépendant de la langue)
-        $wuNames = 'WUServer', 'WUStatusServer', 'UseWUServer', 'NoAutoUpdate', 'AUOptions', 'DisableWindowsUpdateAccess',
-                   'DeferQualityUpdates', 'DeferFeatureUpdates', 'DisableDualScan', 'SetPolicyDrivenUpdateSourceForQualityUpdates',
-                   'DoNotConnectToWindowsUpdateInternetLocations', 'TargetReleaseVersion'
-        # VBScript : extensions .vbs / .vbe ou moteurs wscript / cscript dans les scripts, préférences et modèles d'administration des GPO
-        $rxVbs   = '(?i)\.vb[se]\b|\b[wc]script(\.exe)?\b'
-        $scrType = @{ Startup = 'Script de démarrage'; Shutdown = 'Script d''arrêt'; Logon = 'Script d''ouverture de session'; Logoff = 'Script de fermeture de session' }
-        $gppType = @{ ScheduledTasks = 'Tâche planifiée (préférences)'; Registry = 'Registre (préférences)'; Shortcuts = 'Raccourci (préférences)'; Files = 'Fichier (préférences)'
-                      Services = 'Service (préférences)'; DataSources = 'Source de données (préférences)' }
-        $vbsAll  = New-Object System.Collections.Generic.List[object]
-        # Groupe contenant au moins un ordinateur (appartenance imbriquée comprise), mis en cache par SID
-        $grpPc = @{}
-        $hasPc = { param($sid)
-            if (-not $grpPc.ContainsKey($sid)) {
-                $grpPc[$sid] = $false
-                try {
-                    $gdn = [string]([adsi]"LDAP://<SID=$sid>").Properties['distinguishedName'][0]
-                    if ($gdn) {
-                        $esc = $gdn -replace '\\', '\5c' -replace '\*', '\2a' -replace '\(', '\28' -replace '\)', '\29'
-                        $dsg = New-Object DirectoryServices.DirectorySearcher([adsi]"LDAP://$defNC", "(&(objectCategory=computer)(memberOf:1.2.840.113556.1.4.1941:=$esc))", [string[]]('name'))
-                        $dsg.SizeLimit = 1
-                        $grpPc[$sid] = [bool]$dsg.FindOne()
-                    }
-                } catch { }
-            }
-            $grpPc[$sid]
-        }
-        $gpos = @(Get-GPO -All)
-        $i = 0
-        $res = foreach ($g in $gpos) {
-            $i++; Write-Progress -Activity 'Analyse des GPO' -Status $g.DisplayName -PercentComplete ($i / $gpos.Count * 100)
-            $id  = $g.Id.ToString().ToLower()
-            $lk  = if ($links.ContainsKey($id)) { @($links[$id]) } else { @() }
-            $wu  = ''; $wuSrv = ''
-            $pol = "\\$dns\SYSVOL\$dns\Policies\{$($g.Id)}\Machine\Registry.pol"
-            if (Test-Path -LiteralPath $pol) {
-                $txt = [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($pol))
-                $wu  = ($wuNames | Where-Object { $txt -match ";$_\x00" }) -join ', '
-                if ($txt -match '(?s);WUServer\x00;.{2};.{2};([^\x00]*)') { $wuSrv = $Matches[1] }
-            }
-            $gpp = "\\$dns\SYSVOL\$dns\Policies\{$($g.Id)}\Machine\Preferences\Registry\Registry.xml"
-            if ((Test-Path -LiteralPath $gpp) -and (Select-String -LiteralPath $gpp -Pattern 'WindowsUpdate' -SimpleMatch -Quiet)) {
-                $wu = (@($wu, 'GPP registre') | Where-Object { $_ }) -join ', '
-            }
-            # Scripts VBScript : scripts.ini / psscripts.ini (démarrage, arrêt, ouverture et fermeture de session), préférences (XML), Registry.pol
-            $gdir = "\\$dns\SYSVOL\$dns\Policies\{$($g.Id)}"
-            $lkA  = @($lk | Where-Object Actif).Count
-            foreach ($part in @(@('Machine', 'Ordinateur'), @('User', 'Utilisateur'))) {
-                $pdir = Join-Path $gdir $part[0]
-                if (-not (Test-Path -LiteralPath $pdir)) { continue }
-                foreach ($f in @(Get-ChildItem -LiteralPath $pdir -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.ini', '.xml', '.pol' })) {
-                    $txt = try { if ($f.Extension -eq '.pol') { [Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes($f.FullName)) } else { Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop } } catch { '' }
-                    if ($txt -notmatch $rxVbs) { continue }
-                    $found = New-Object System.Collections.Generic.List[object]
-                    if ($f.Name -in 'scripts.ini', 'psscripts.ini') {
-                        $sec = $null; $cmd = [ordered]@{}
-                        foreach ($l in ($txt -split "`r?`n")) {
-                            if ($l -match '^\s*\[(.+)\]') { $sec = $Matches[1].Trim(); continue }
-                            if ($l -match '^\s*(\d+)(CmdLine|Parameters)\s*=\s*(.*)$') {
-                                $key = "$sec|$($Matches[1])"
-                                if (-not $cmd.Contains($key)) { $cmd[$key] = @{} }
-                                $cmd[$key][$Matches[2]] = $Matches[3].Trim()
-                            }
-                        }
-                        foreach ($k in $cmd.Keys) {
-                            $line = (@($cmd[$k]['CmdLine'], $cmd[$k]['Parameters']) | Where-Object { $_ }) -join ' '
-                            $st   = $k.Split('|')[0]
-                            if ($line -match $rxVbs) { $found.Add(@($(if ($scrType.ContainsKey($st)) { $scrType[$st] } else { "Script ($st)" }), $line)) }
-                        }
-                    } elseif ($f.Extension -eq '.pol') {
-                        foreach ($m in [regex]::Matches($txt, '(?i)[^\x00;\[\]]*(?:\.vb[se]\b|\b[wc]script(?:\.exe)?\b)[^\x00;\[\]]*')) {
-                            $v = ($m.Value -replace '[\x00-\x1f]').Trim()
-                            if ($v) { $found.Add(@("Registre (modèles d'administration)", $v)) }
-                        }
-                    } else {
-                        $folder = if ($f.FullName -match '[\\/]Preferences[\\/]([^\\/]+)[\\/]') { $Matches[1] } else { $null }
-                        $type   = if ($folder -and $gppType.ContainsKey($folder)) { $gppType[$folder] } elseif ($folder) { "Préférences ($folder)" } else { $f.Name }
-                        $dec    = { param($x) [System.Net.WebUtility]::HtmlDecode([string]$x).Trim() }
-                        if ($folder -eq 'ScheduledTasks') {
-                            # Tâches planifiées : programme et arguments de chaque tâche réunis sur une ligne, précédés du nom de la tâche
-                            foreach ($m in [regex]::Matches($txt, '(?s)<(TaskV2|Task|ImmediateTaskV2|ImmediateTask)\b[^>]*?\bname="([^"]*)"(.*?)</\1>')) {
-                                $b = $m.Groups[3].Value
-                                $parts = @(@([regex]::Matches($b, '\b(?:appName|args)="([^"]*)"') | ForEach-Object { & $dec $_.Groups[1].Value }) +
-                                           @([regex]::Matches($b, '<(?:Command|Arguments)>([^<]*)</') | ForEach-Object { & $dec $_.Groups[1].Value }) | Where-Object { $_ })
-                                $line = $parts -join ' '
-                                if ($line -match $rxVbs) { $found.Add(@($type, "$(& $dec $m.Groups[2].Value) : $line")) }
-                            }
-                        } else {
-                            # Autres préférences : valeurs d'attributs et textes d'éléments contenant un script VBScript
-                            $vals = @([regex]::Matches($txt, '="([^"]*)"') | ForEach-Object { $_.Groups[1].Value }) + @([regex]::Matches($txt, '>([^<]+)<') | ForEach-Object { $_.Groups[1].Value })
-                            foreach ($v in @($vals | ForEach-Object { & $dec $_ } | Where-Object { $_ -match $rxVbs } | Sort-Object -Unique)) { $found.Add(@($type, $v)) }
-                        }
-                    }
-                    foreach ($x in $found) {
-                        $vbsAll.Add([pscustomobject]@{ GPO = $g.DisplayName; LiensActifs = $lkA; Partie = $part[1]; Type = $x[0]
-                                                        Commande = $(if ($x[1].Length -gt 250) { $x[1].Substring(0, 250) + '...' } else { $x[1] }); Fichier = $f.FullName.Substring($gdir.Length + 1) })
-                    }
-                }
-            }
-            # MS16-072 : les ordinateurs doivent pouvoir lire la GPO. Lecture accordée à Utilisateurs authentifiés (S-1-5-11), Ordinateurs du domaine (-515),
-            # un compte ordinateur ou un groupe qui contient des ordinateurs (filtrage de sécurité volontaire sur des postes précis)
-            $read = Get-GPPermission -Guid $g.Id -All | Where-Object {
-                $_.Trustee.Sid -and [string]$_.Permission -in 'GpoRead', 'GpoApply' } | Where-Object {
-                $sid = $_.Trustee.Sid.Value
-                $sid -eq 'S-1-5-11' -or $sid -like 'S-1-5-21-*-515' -or [string]$_.Trustee.SidType -eq 'Computer' -or
-                ([string]$_.Trustee.SidType -in 'Group', 'Alias' -and (& $hasPc $sid)) } | Select-Object -First 1
-            [pscustomobject]@{
-                GPO           = $g.DisplayName
-                Liens         = $lk.Count
-                LiensActifs   = @($lk | Where-Object Actif).Count
-                Vide          = -not $ext[$id]
-                Statut        = [string]$g.GpoStatus
-                VersionKO     = ($g.Computer.DSVersion -ne $g.Computer.SysvolVersion) -or ($g.User.DSVersion -ne $g.User.SysvolVersion)
-                LectureKO     = -not $read
-                WindowsUpdate = $wu
-                WUServer      = $wuSrv
-                Modifiee      = $g.ModificationTime
-            }
-        }
-        Write-Progress -Activity 'Analyse des GPO' -Completed
-
-        $since = (Get-Date).AddDays(-$Days)
-        $sum = [pscustomobject]@{
-            Total               = $res.Count
-            NonLiees            = @($res | Where-Object Liens -eq 0).Count
-            TousLiensDesactives = @($res | Where-Object { $_.Liens -gt 0 -and $_.LiensActifs -eq 0 }).Count
-            Vides               = @($res | Where-Object Vide).Count
-            VersionAD_SYSVOL_KO = @($res | Where-Object VersionKO).Count
-            DroitsLectureKO     = @($res | Where-Object LectureKO).Count
-            ModifieesPeriode    = @($res | Where-Object { $_.Modifiee -gt $since }).Count
-        }
-        Add-Section 'GPO : synthèse' $sum -Red @{ VersionAD_SYSVOL_KO = { $_.VersionAD_SYSVOL_KO -gt 0 }; DroitsLectureKO = { $_.DroitsLectureKO -gt 0 } }
-        Add-Section 'GPO : paramètres Windows Update (interaction avec le SUP)' ($res | Where-Object WindowsUpdate | Select-Object GPO, LiensActifs, WindowsUpdate, WUServer) -Red @{
-            WindowsUpdate = { $_.LiensActifs -gt 0 -and $_.WindowsUpdate -match 'Defer|DisableDualScan|SetPolicyDriven|TargetReleaseVersion' } } `
-            -Note ("WindowsUpdate en rouge : paramètres WUfB (report, dual scan) actifs. WUServer : serveur WSUS imposé par la GPO, prioritaire sur la stratégie locale posée par le client SCCM " +
-                   "(information seulement, sans alerte).")
-        Add-Section 'GPO : à revoir' ($res | Where-Object { $_.Liens -eq 0 -or $_.Vide -or $_.VersionKO -or $_.LectureKO -or ($_.Liens -gt 0 -and $_.LiensActifs -eq 0) } |
-                                      Sort-Object GPO | Select-Object GPO, Liens, LiensActifs, Vide, Statut, VersionKO, LectureKO, Modifiee) -Red @{
-            Liens = { $_.Liens -eq 0 }; LiensActifs = { $_.LiensActifs -eq 0 }; Vide = { $_.Vide }; VersionKO = { $_.VersionKO }; LectureKO = { $_.LectureKO } } `
-            -Note ("GPO présentes si au moins un critère : non liée, tous liens désactivés, vide, VersionKO ou LectureKO. Liens : liaisons (domaine, OU, sites AD) ; LiensActifs : liaisons activées, 0 = GPO appliquée nulle part. " +
-                   "Vide : aucun paramètre ordinateur ni utilisateur. Statut : parties activées (AllSettingsEnabled, UserSettingsDisabled, ComputerSettingsDisabled, AllSettingsDisabled). " +
-                   "VersionKO : version différente entre l'AD et SYSVOL (réplication incomplète). LectureKO : aucun ordinateur ne peut lire la GPO (MS16-072), " +
-                   "c'est-à-dire ni Utilisateurs authentifiés, ni Ordinateurs du domaine, ni un compte ordinateur, ni un groupe contenant des ordinateurs n'a le droit de lecture.")
-        Add-Section "GPO : modifiées depuis $Days j" ($res | Where-Object { $_.Modifiee -gt $since } | Sort-Object Modifiee -Descending | Select-Object GPO, Modifiee, LiensActifs)
-        Add-Section 'GPO : exécution de scripts VBScript' ($vbsAll | Sort-Object GPO, Partie, Type, Commande) -Red @{ GPO = { $_.LiensActifs -gt 0 }; LiensActifs = { $_.LiensActifs -gt 0 } } `
-            -Note ("Microsoft déprécie VBScript : fonctionnalité à la demande activée par défaut depuis Windows 11 24H2, désactivée par défaut vers 2027, puis retirée de Windows. " +
-                   "Les scripts .vbs / .vbe lancés par wscript ou cscript cesseront alors de fonctionner : les réécrire en PowerShell. " +
-                   "Recherche dans les scripts de démarrage, d'arrêt, d'ouverture et de fermeture de session, les préférences (tâches planifiées, registre, raccourcis, fichiers...) et les modèles d'administration (Registry.pol). " +
-                   "Non détecté : un script .bat ou .ps1 qui appelle lui-même un .vbs, et les scripts d'ouverture de session définis sur les comptes AD (attribut scriptPath). Rouge : GPO liée et active.")
-        $vbsOn = @($vbsAll | Where-Object LiensActifs -gt 0 | ForEach-Object GPO | Sort-Object -Unique)
-        if ($vbsOn.Count) { Add-Finding ALERTE 'GPO' "$($vbsOn.Count) GPO actives exécutent du VBScript (dépréciation annoncée) : $(($vbsOn | Select-Object -First 5) -join ', ')" }
-        elseif ($vbsAll.Count) { Add-Finding INFO 'GPO' "VBScript présent uniquement dans des GPO non liées ou désactivées" }
-
-        foreach ($g in ($res | Where-Object { $_.WindowsUpdate -and $_.LiensActifs -gt 0 })) {
-            if ($g.WindowsUpdate -match 'Defer|DisableDualScan|SetPolicyDriven|TargetReleaseVersion') { Add-Finding ALERTE 'GPO' "'$($g.GPO)' : paramètres WUfB ($($g.WindowsUpdate)), vérifier l'absence de dual scan" }
-        }
-        if ($sum.VersionAD_SYSVOL_KO) { Add-Finding ALERTE 'GPO' "$($sum.VersionAD_SYSVOL_KO) GPO avec version AD différente de SYSVOL (réplication ?)" }
-        if ($sum.DroitsLectureKO)     { Add-Finding ALERTE 'GPO' "$($sum.DroitsLectureKO) GPO qu'aucun ordinateur ne peut lire (ni Utilisateurs authentifiés, ni Ordinateurs du domaine, ni compte ou groupe d'ordinateurs)" }
-        Add-Finding INFO 'GPO' "$($sum.Total) GPO : $($sum.NonLiees) non liées, $($sum.Vides) vides, $($sum.ModifieesPeriode) modifiées sur $Days j"
-    }
 }
 #endregion
 
@@ -3898,9 +4149,19 @@ ORDER BY CASE ob.type WHEN 'V' THEN 0 ELSE 1 END
                "Si la version est absente du catalogue (produit Windows Server non synchronisé par le SUP) : dernier correctif installé d'après Windows (Win32_QuickFixEngineering) et sa date d'installation, " +
                "rouge s'il est antérieur au Patch Tuesday du mois précédent. " +
                "Colonnes Disque : espace libre / taille totale en Go, puis pourcentage libre, rouge sous 10 %. UpTime_J : jours depuis le dernier démarrage, rouge au-delà de 40 j (mises à jour mensuelles non finalisées).")
+    $conWks = @($conList | Where-Object { $_.OS -and $_.OS -notlike '*Server*' })
     Add-Section 'Infra : consoles SCCM détectées' ($conList | Select-Object Nom, @{ n = 'Type'; e = { if ($_.OS -like '*Server*') { 'Serveur' } elseif ($_.OS) { 'Poste' } else { 'Inconnu' } } }, OS, Version,
-                                                    @{ n = 'Source'; e = { ($_.Sources | ForEach-Object { if ($_ -eq 'inventaire') { 'Inventaire logiciel' } else { 'Connexion de console (30 j)' } }) -join ', ' } }) `
-        -Note 'Hors serveur de site. Une machine sans client SCCM n''apparaît que si la console y a été ouverte dans les 30 derniers jours.'
+                                                    @{ n = 'Source'; e = { ($_.Sources | ForEach-Object { if ($_ -eq 'inventaire') { 'Installée (inventaire logiciel)' } else { 'Ouverte depuis ce poste (30 derniers jours)' } }) -join ', ' } }) `
+        -Red @{ Type = { $conWks.Count -gt 5 -and $_.Type -eq 'Poste' } } `
+        -Note ("Hors serveur de site. Source : « Installée » = la console figure dans les programmes installés (inventaire logiciel du client SCCM) ; « Ouverte depuis ce poste » = " +
+               "la console s'est connectée au site depuis cette machine (Administration > Sécurité > Connexions de console, SCCM n'en garde que les 30 derniers jours). " +
+               "Une machine sans client SCCM n'apparaît donc que si la console y a été ouverte dans les 30 derniers jours. " +
+               "Type en rouge : console installée sur plus de 5 postes de travail. Chaque console ouvre l'accès au fournisseur SMS avec les droits de la personne connectée : " +
+               "plus elle est répandue, plus la surface d'attaque augmente (poste non durci, session volée) et plus il y a de consoles à mettre à jour après chaque version de SCCM.")
+    if ($conWks.Count -gt 5) {
+        Add-Finding ALERTE 'Consoles' ("Console SCCM installée sur $($conWks.Count) postes de travail (au-delà de 5). Recommandation : la réserver à quelques postes d'administration dédiés " +
+                                       "ou à un serveur de rebond (bureau à distance ou RemoteApp), la désinstaller des autres postes et limiter les droits de chacun avec le RBAC.")
+    }
 }
 #endregion
 
@@ -3914,7 +4175,7 @@ if ($TabSel) {
     foreach ($x in @($Findings | Where-Object { $_.Onglet -ne 'Constats' -and $_.Onglet -notin $TabSel })) { [void]$Findings.Remove($x) }
 }
 $html = New-HtmlReport -Title "Bilan de santé SCCM | site $SiteCode ($SiteServer)" `
-    -Meta "Script v$ScriptVersion$(if ($TabSel) { ' | Onglets : ' + ($TabSel -join ', ') }) | Généré le $(Get-Date -Format 'dd/MM/yyyy HH:mm') | Période : $Days j | SQL : $SqlServer / $Database | Cellule rouge : valeur hors norme | Heures locales"
+    -Meta "Script v$ScriptVersion$(if ($TabSel) { ' | Onglets : ' + ($TabSel -join ', ') }) | Généré le $(Get-Date -Format 'dd/MM/yyyy HH:mm') | Période : $Days j | SQL : $SqlServer / $Database | Heures locales"
 $htmlPath = Join-Path $ReportDir "SCCMHealth_${SiteCode}_${stamp}.html"
 $html | Out-File -FilePath $htmlPath -Encoding utf8
 
